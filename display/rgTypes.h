@@ -298,10 +298,41 @@ struct RgSegmentLL
   float lonB = 0.0f;
 };
 
+enum class RgMapShapeType : uint8_t
+{
+  Unknown = 0,
+  Point = 1,
+  PolyLine = 3,
+  Polygon = 5
+};
+
+struct RgPointLL
+{
+  float lat = 0.0f;
+  float lon = 0.0f;
+};
+
 struct RgPolylineSet
 {
+  RgMapShapeType shapeType = RgMapShapeType::Unknown;
   std::vector<RgSegmentLL> segments;
-  bool empty() const { return segments.empty(); }
+  std::vector<RgPointLL> points;
+  std::vector<std::string> dbfFields;
+  bool empty() const { return segments.empty() && points.empty(); }
+};
+
+struct RgMapLabel
+{
+  float lat = 0.0f;
+  float lon = 0.0f;
+  std::string text;
+};
+
+struct RgMapLabelSet
+{
+  std::string fieldName;
+  std::vector<RgMapLabel> labels;
+  bool empty() const { return labels.empty(); }
 };
 
 bool rgWildcardMatch(std::string_view pattern, std::string_view text);

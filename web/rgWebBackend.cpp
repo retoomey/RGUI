@@ -396,6 +396,23 @@ RequestId RgWebBackend::requestShapefile(const std::string& mapId)
   return reqId;
 }
 
+RequestId RgWebBackend::requestShapefileLabels(const std::string& mapId,
+                                             const std::string& fieldName)
+{
+  const RequestId reqId = myNextRequestId++;
+  auto* ctx = new FetchContext();
+  ctx->alive = myAlive;
+  ctx->owner = this;
+  ctx->reqId = reqId;
+  ctx->kind = FetchContext::Kind::ShapefileLabels;
+  ctx->mapId = mapId;
+  ctx->fieldName = fieldName;
+
+  std::string url = "/api/map_labels?id=" + urlEncode(mapId) + "&field=" + urlEncode(fieldName);
+  startFetch(ctx, url);
+  return reqId;
+}
+
 void RgWebBackend::cancelRequest(RequestId reqId)
 {
   if (reqId == kInvalidRequestId) return;
@@ -562,6 +579,17 @@ void RgWebBackend::handleFetchDone(FetchContext* ctx, bool httpOk, int /*httpSta
       myCompletedEvents.push_back(std::move(ev));
       break;
     }
+
+    case FetchContext::Kind::ShapefileLabels: {
+      CompletedEvent ev;
+      ev.type = CompletedEvent::Type::ShapefileLabels;
+      ev.reqId = ctx->reqId;
+      ev.mapId = ctx->mapId;
+      ev.fieldName = ctx->fieldName;
+      ev.ok = httpOk && data && size > 0 && rgDecodeMapLabelsBinary(data, size, ev.mapLabels);
+      myCompletedEvents.push_back(std::move(ev));
+      break;
+    }
   }
 }
 
@@ -590,6 +618,10 @@ void RgWebBackend::poll(IDataBackendEvents& events)
         break;
       case CompletedEvent::Type::Shapefile:
         events.onShapefileLoaded(ev.reqId, ev.mapId, ev.ok, std::move(ev.polylines));
+        break;
+      case CompletedEvent::Type::ShapefileLabels:
+        events.onShapefileLabelsLoaded(ev.reqId, ev.mapId, ev.fieldName, ev.ok,
+                                       std::move(ev.mapLabels));
         break;
     }
   }

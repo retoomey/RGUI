@@ -205,6 +205,24 @@ RequestId RgNativeBackend::requestShapefile(const std::string& mapId)
   return id;
 }
 
+RequestId RgNativeBackend::requestShapefileLabels(const std::string& mapId,
+                                                const std::string& fieldName)
+{
+  RequestId id = kInvalidRequestId;
+  {
+    std::lock_guard<std::mutex> lock(myQueueMutex);
+    id = myNextRequestId++;
+    WorkItem item;
+    item.id = id;
+    item.kind = WorkItem::Kind::ShapefileLabels;
+    item.mapId = mapId;
+    item.fieldName = fieldName;
+    myWorkQueue.push_back(std::move(item));
+  }
+  myWorkCv.notify_one();
+  return id;
+}
+
 void RgNativeBackend::cancelRequest(RequestId reqId)
 {
   if (reqId == kInvalidRequestId) return;
@@ -278,6 +296,11 @@ void RgNativeBackend::workerLoop()
         ev.mapId = std::move(item.mapId);
         ev.ok = RgRapioService::loadShapefile(ev.mapId, ev.polylines);
         break;
+      case WorkItem::Kind::ShapefileLabels:
+        ev.mapId = std::move(item.mapId);
+        ev.fieldName = std::move(item.fieldName);
+        ev.ok = RgRapioService::loadShapefileLabels(ev.mapId, ev.fieldName, ev.mapLabels);
+        break;
     }
 
     {
@@ -324,6 +347,9 @@ void RgNativeBackend::poll(IDataBackendEvents& events)
         break;
       case WorkItem::Kind::Shapefile:
         events.onShapefileLoaded(ev.id, ev.mapId, ev.ok, std::move(ev.polylines));
+        break;
+      case WorkItem::Kind::ShapefileLabels:
+        events.onShapefileLabelsLoaded(ev.id, ev.mapId, ev.fieldName, ev.ok, std::move(ev.mapLabels));
         break;
     }
   }

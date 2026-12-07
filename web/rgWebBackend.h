@@ -58,6 +58,8 @@ public:
   RequestId requestVolume(const RgVolumeRequest& req) override;
   RequestId requestEarthTexture(const std::string& mapId) override;
   RequestId requestShapefile(const std::string& mapId) override;
+  RequestId requestShapefileLabels(const std::string& mapId,
+                                   const std::string& fieldName) override;
   void cancelRequest(RequestId reqId) override;
   void poll(IDataBackendEvents& events) override;
 
@@ -71,7 +73,8 @@ private:
       Product,
       Volume,
       Earth,
-      Shapefile
+      Shapefile,
+      ShapefileLabels
     };
     std::shared_ptr<bool> alive;
     RgWebBackend* owner = nullptr;
@@ -81,6 +84,7 @@ private:
     std::string sourceName;
     RecordEntry entry;
     std::string mapId;
+    std::string fieldName;
   };
 
   struct CompletedEvent
@@ -92,7 +96,8 @@ private:
       Product,
       Volume,
       Earth,
-      Shapefile
+      Shapefile,
+      ShapefileLabels
     };
     Type type = Type::Sources;
     RequestId reqId = kInvalidRequestId;
@@ -104,8 +109,10 @@ private:
     RgProductData productData;
     RgVolumeLoadResult volumeData;
     std::string mapId;
+    std::string fieldName;
     RgEarthImage earthImg;
     RgPolylineSet polylines;
+    RgMapLabelSet mapLabels;
   };
 
   static std::string urlEncode(const std::string& s);

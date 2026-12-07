@@ -85,6 +85,8 @@ public:
 
   static bool loadEarthTexture(const std::string& mapId, RgEarthImage& outImg);
   static bool loadShapefile(const std::string& mapId, RgPolylineSet& outPolylines);
+  static bool loadShapefileLabels(const std::string& mapId, const std::string& fieldName,
+                                  RgMapLabelSet& outLabels);
   static std::shared_ptr<RgColorMap> loadColorMapByName(const std::string& name);
 
   static std::shared_ptr<RgColorMap> convertColorMap(const rapio::ColorMap& cm);

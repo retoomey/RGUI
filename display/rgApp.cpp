@@ -53,6 +53,7 @@ public:
   using OnVolumeFn = void (wg_App::*)(RequestId, bool, bool, RgVolumeLoadResult&&);
   using OnEarthFn = void (wg_App::*)(RequestId, const std::string&, bool, RgEarthImage&&);
   using OnShpFn = void (wg_App::*)(RequestId, const std::string&, bool, RgPolylineSet&&);
+  using OnShpLabelsFn = void (wg_App::*)(RequestId, const std::string&, const std::string&, bool, RgMapLabelSet&&);
 
   BackendEventRouter(wg_App& app,
                      OnSourcesFn onSources,
@@ -60,7 +61,8 @@ public:
                      OnProductFn onProduct,
                      OnVolumeFn onVolume,
                      OnEarthFn onEarth,
-                     OnShpFn onShp)
+                     OnShpFn onShp,
+                     OnShpLabelsFn onShpLabels)
     : myApp(app)
     , myOnSources(onSources)
     , myOnCatalogMeta(onCatalogMeta)
@@ -68,6 +70,7 @@ public:
     , myOnVolume(onVolume)
     , myOnEarth(onEarth)
     , myOnShp(onShp)
+    , myOnShpLabels(onShpLabels)
   {
   }
 
@@ -105,6 +108,13 @@ public:
     (myApp.*myOnShp)(reqId, mapId, ok, std::move(polylines));
   }
 
+  void onShapefileLabelsLoaded(RequestId reqId, const std::string& mapId,
+                               const std::string& fieldName, bool ok,
+                               RgMapLabelSet&& labels) override
+  {
+    (myApp.*myOnShpLabels)(reqId, mapId, fieldName, ok, std::move(labels));
+  }
+
 private:
   wg_App& myApp;
   OnSourcesFn myOnSources;
@@ -113,6 +123,7 @@ private:
   OnVolumeFn myOnVolume;
   OnEarthFn myOnEarth;
   OnShpFn myOnShp;
+  OnShpLabelsFn myOnShpLabels;
 };
 
 } // namespace
@@ -151,6 +162,12 @@ bool wg_App::init()
 
 void wg_App::shutdown()
 {
+  for (const auto& kv : myPendingMapLabelReqs) {
+    myBackend.cancelRequest(kv.second);
+  }
+  myPendingMapLabelReqs.clear();
+  myMapLabelCache.clear();
+  myFailedMapLabelUntilSec.clear();
   myData.clearAllCache();
   myVolumeCache.clearAll(myBackend);
   for (auto& pane : myPanes) {
@@ -164,6 +181,7 @@ void wg_App::shutdown()
     pane.fbo.destroy();
   }
   myPanes.clear();
+  myMapPreviewFbo.destroy();
   myIcons.shutdown();
   myRenderer.shutdown();
 }
@@ -296,6 +314,67 @@ void wg_App::handleShapefileLoaded(RequestId reqId, const std::string& mapId,
                                    bool ok, RgPolylineSet&& polylines)
 {
   myRenderer.onShapefileLoaded(reqId, mapId, ok, std::move(polylines));
+}
+
+void wg_App::handleShapefileLabelsLoaded(RequestId reqId, const std::string& mapId,
+                                         const std::string& fieldName, bool ok,
+                                         RgMapLabelSet&& labels)
+{
+  const std::string key = mapId + "\n" + fieldName;
+  auto pendIt = myPendingMapLabelReqs.find(key);
+  if (pendIt == myPendingMapLabelReqs.end() || pendIt->second != reqId) {
+    return;
+  }
+  myPendingMapLabelReqs.erase(pendIt);
+
+  if (!ok || labels.empty()) {
+    myFailedMapLabelUntilSec[key] = ImGui::GetTime() + 10.0;
+    return;
+  }
+
+  myFailedMapLabelUntilSec.erase(key);
+  CachedMapLabelSet& dst = myMapLabelCache[key];
+  dst.items.clear();
+  dst.items.reserve(labels.labels.size());
+  for (auto& lbl : labels.labels) {
+    if (lbl.text.empty()) continue;
+    CachedMapLabelItem item;
+    item.lat = lbl.lat;
+    item.lon = lbl.lon;
+    item.ecef = latLonHeightToECEF(lbl.lat, lbl.lon, 0.42);
+    item.unitDir = item.ecef.unit();
+    item.text = std::move(lbl.text);
+    dst.items.push_back(std::move(item));
+  }
+}
+
+const wg_App::CachedMapLabelSet* wg_App::getOrRequestMapLabels(const std::string& mapId,
+                                                               const std::string& fieldName)
+{
+  if (mapId.empty() || fieldName.empty()) return nullptr;
+  const std::string key = mapId + "\n" + fieldName;
+  auto it = myMapLabelCache.find(key);
+  if (it != myMapLabelCache.end()) {
+    return &it->second;
+  }
+  if (myPendingMapLabelReqs.find(key) != myPendingMapLabelReqs.end()) {
+    return nullptr;
+  }
+  auto failIt = myFailedMapLabelUntilSec.find(key);
+  if (failIt != myFailedMapLabelUntilSec.end() && ImGui::GetTime() < failIt->second) {
+    return nullptr;
+  }
+  const RequestId reqId = myBackend.requestShapefileLabels(mapId, fieldName);
+  if (reqId != kInvalidRequestId) {
+    myPendingMapLabelReqs[key] = reqId;
+  }
+  return nullptr;
+}
+
+bool wg_App::isMapLabelsLoading(const std::string& mapId, const std::string& fieldName) const
+{
+  if (mapId.empty() || fieldName.empty()) return false;
+  return myPendingMapLabelReqs.find(mapId + "\n" + fieldName) != myPendingMapLabelReqs.end();
 }
 
 void wg_App::requestClosePrompt()
@@ -514,11 +593,13 @@ void wg_App::loadFromPrefs()
         ov.url = pm.url;
         ov.visible = pm.visible;
         ov.only = pm.only;
-        ov.lineWidth = pm.lineWidth;
+        ov.lineWidth = std::clamp(pm.lineWidth, 1, 5);
         ov.r = pm.r / 255.0f;
         ov.g = pm.g / 255.0f;
         ov.b = pm.b / 255.0f;
         ov.opacity = std::clamp(pm.opacity, 0.1f, 1.0f);
+        ov.labelField = pm.labelField;
+        ov.showLabels = pm.showLabels;
         pane.shapefiles.push_back(std::move(ov));
       }
     }
@@ -695,11 +776,13 @@ PrefState wg_App::buildPrefState() const
       pm.url = m.url;
       pm.visible = m.visible;
       pm.only = m.only;
-      pm.lineWidth = m.lineWidth;
+      pm.lineWidth = std::clamp(m.lineWidth, 1, 5);
       pm.r = static_cast<unsigned char>(std::clamp(m.r * 255.0f, 0.0f, 255.0f));
       pm.g = static_cast<unsigned char>(std::clamp(m.g * 255.0f, 0.0f, 255.0f));
       pm.b = static_cast<unsigned char>(std::clamp(m.b * 255.0f, 0.0f, 255.0f));
       pm.opacity = std::clamp(m.opacity, 0.1f, 1.0f);
+      pm.labelField = m.labelField;
+      pm.showLabels = m.showLabels;
       pw.maps.push_back(std::move(pm));
     }
     int savedIdx = -1;
@@ -1593,7 +1676,8 @@ void wg_App::update(double dtSec, double rawDtSec)
     &wg_App::handleProductLoaded,
     &wg_App::handleVolumeLoaded,
     &wg_App::handleEarthTextureLoaded,
-    &wg_App::handleShapefileLoaded);
+    &wg_App::handleShapefileLoaded,
+    &wg_App::handleShapefileLabelsLoaded);
   myBackend.poll(router);
 
   // Loop playback honoring LoopPrefs (numberOfFrames, minPerFrame, millisecPerFrame, first/end dwell, rock mode)
@@ -1772,10 +1856,12 @@ void wg_App::renderOffscreenPanes()
     }
 
     if (!pane.baseMap.url.empty()) {
-      rp.maps.push_back({ pane.baseMap.url, true, pane.baseMap.visible, 1.0f, 1.0f, 1.0f, 1.0f });
+      rp.maps.push_back({ pane.baseMap.url, true, pane.baseMap.visible, 1.0f, 1.0f, 1.0f, 1.0f, 1 });
     }
     for (const auto& ml : pane.shapefiles) {
-      rp.maps.push_back({ ml.url, false, ml.visible, ml.r, ml.g, ml.b, std::clamp(ml.opacity, 0.1f, 1.0f) });
+      rp.maps.push_back({ ml.url, false, ml.visible, ml.r, ml.g, ml.b,
+                          std::clamp(ml.opacity, 0.1f, 1.0f),
+                          std::clamp(ml.lineWidth, 1, 5) });
     }
 
     if (pane.show2DTable && pane.showTableTracker && pane.table2D.hasVisibleRange) {
@@ -1854,10 +1940,44 @@ void wg_App::renderOffscreenPanes()
       myRenderer.renderPane(pane.slice.ppiFbo, ppiRp);
     }
   }
+
+  if (myMapPreviewActiveThisFrame && myShowAddMapPreview && !myAddMapDraft.url.empty() &&
+      myMapPreviewFbo.width > 0 && myMapPreviewFbo.height > 0) {
+    RenderPaneParams previewRp;
+    previewRp.width = myMapPreviewFbo.width;
+    previewRp.height = myMapPreviewFbo.height;
+    myMapPreviewCamera.setFlatProjection(true);
+    previewRp.camera = &myMapPreviewCamera;
+    previewRp.flatProjection = true;
+    previewRp.showSpaceBackdrop = false;
+    previewRp.showSpaceSatellites = false;
+    previewRp.depthIntersect3D = false;
+    previewRp.earthBrightness = std::clamp(myDisplayPrefs.earthBrightness, 0.15f, 1.0f);
+    previewRp.bgColor[0] = 14.0f / 255.0f;
+    previewRp.bgColor[1] = 20.0f / 255.0f;
+    previewRp.bgColor[2] = 30.0f / 255.0f;
+
+    if (myShowAddMapPreviewEarth) {
+      const DisplayPane* ap = activePane();
+      std::string earthUrl = (ap && !ap->baseMap.url.empty())
+        ? ap->baseMap.url
+        : myBackend.defaultEarthMapId();
+      if (!earthUrl.empty()) {
+        previewRp.maps.push_back({ earthUrl, true, true, 1.0f, 1.0f, 1.0f, 1.0f, 1 });
+      }
+    }
+
+    previewRp.maps.push_back({ myAddMapDraft.url, false, true,
+                               myAddMapDraft.r, myAddMapDraft.g, myAddMapDraft.b,
+                               std::clamp(myAddMapDraft.opacity, 0.1f, 1.0f),
+                               std::clamp(myAddMapDraft.lineWidth, 1, 5) });
+    myRenderer.renderPane(myMapPreviewFbo, previewRp);
+  }
 }
 
 void wg_App::renderUI()
 {
+  myMapPreviewActiveThisFrame = false;
   if (myUiMetrics.generation != myUiLayoutGen ||
       std::abs(myUiMetrics.fontSize - ImGui::GetFontSize()) > 0.1f) {
     recomputeUiLayoutMetrics();

@@ -85,6 +85,8 @@ struct ShapefileOverlay
   float g = 1.0f;
   float b = 1.0f;
   float opacity = 1.0f;
+  std::string labelField;
+  bool showLabels = false;
 };
 
 enum class TableTrackMode : int
@@ -423,6 +425,13 @@ private:
   void drawFeaturesToolsSubTab(DisplayPane& pane);
   void drawFeaturesHudSubTab(DisplayPane& pane);
   void drawFeaturesMapsSubTab(DisplayPane& pane);
+  void drawShapefileOverlayControls(ShapefileOverlay& ov, float ctrlW,
+                                    const char* idPrefix, bool showSourceLine,
+                                    bool allowPrefetch = true);
+  void drawMapLabelsOverlay(ImDrawList* dl, const std::vector<ShapefileOverlay>& shapefiles,
+                            const wg_Camera& cam, ImVec2 imgPos, ImVec2 imgSize,
+                            size_t maxLabelsPerMap = 250);
+  void drawShapefilePreview2D(const ShapefileOverlay& ov, const ImVec2& size);
   void drawSourcesTab(DisplayPane* pane);
   void drawCameraTab(DisplayPane* pane);
 
@@ -438,6 +447,25 @@ private:
                                 bool ok, RgEarthImage&& img);
   void handleShapefileLoaded(RequestId reqId, const std::string& mapId,
                              bool ok, RgPolylineSet&& polylines);
+  void handleShapefileLabelsLoaded(RequestId reqId, const std::string& mapId,
+                                   const std::string& fieldName, bool ok,
+                                   RgMapLabelSet&& labels);
+
+  struct CachedMapLabelItem
+  {
+    float lat = 0.0f;
+    float lon = 0.0f;
+    Vec3d ecef;
+    Vec3d unitDir;
+    std::string text;
+  };
+  struct CachedMapLabelSet
+  {
+    std::vector<CachedMapLabelItem> items;
+  };
+  const CachedMapLabelSet* getOrRequestMapLabels(const std::string& mapId,
+                                                   const std::string& fieldName);
+  bool isMapLabelsLoading(const std::string& mapId, const std::string& fieldName) const;
 
   SDL_Window* myWindow = nullptr;
   IDataBackend& myBackend;
@@ -577,10 +605,21 @@ private:
   int myHistoryEditMinutes = 0;
   char myHistoryCustomBuf[32] = {};
 
+  ShapefileOverlay myAddMapDraft;
   char myCustomMapName[128] = {};
   char myCustomMapPath[512] = {};
-  float myCustomMapColor[3] = { 1.0f, 1.0f, 1.0f };
+  char myMapCatalogFilter[128] = {};
+  std::string mySelectedMapFolder; // empty = "All"
   int mySelectedCatalogIdx = -1;
+  bool myShowAddMapPreview = true;
+  bool myShowAddMapPreviewEarth = false;
+  bool myMapPreviewActiveThisFrame = false;
+  PaneFBO myMapPreviewFbo;
+  wg_Camera myMapPreviewCamera;
+
+  std::unordered_map<std::string, CachedMapLabelSet> myMapLabelCache;
+  std::unordered_map<std::string, RequestId> myPendingMapLabelReqs;
+  std::unordered_map<std::string, double> myFailedMapLabelUntilSec;
 };
 
 } // namespace w2sdl

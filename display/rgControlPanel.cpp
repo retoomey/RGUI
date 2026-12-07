@@ -6,12 +6,42 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 namespace w2sdl
 {
 
 namespace
 {
+
+bool eqIgnoreCase(const std::string& a, const char* b)
+{
+  if (!b) return false;
+  const size_t n = std::strlen(b);
+  if (a.size() != n) return false;
+  for (size_t i = 0; i < n; ++i) {
+    if (std::tolower(static_cast<unsigned char>(a[i])) !=
+        std::tolower(static_cast<unsigned char>(b[i]))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+std::string pickDefaultLabelField(const std::vector<std::string>& fields)
+{
+  if (fields.empty()) return {};
+  static const char* kPreferred[] = {
+    "CITY_NAME", "COUNTYNAME", "CNTY_NAME", "RADAR_ID", "SITE_NAME",
+    "NAME", "STATE", "STATE_NAME", "WFO", "CWA", "STREETNAME"
+  };
+  for (const char* pref : kPreferred) {
+    for (const std::string& f : fields) {
+      if (eqIgnoreCase(f, pref)) return f;
+    }
+  }
+  return fields.front();
+}
 
 template <typename SeedFn>
 void drawTableTrackModeControls(DisplayPane& pane, float propAvail, float ctrlW,
@@ -1761,22 +1791,109 @@ void wg_App::drawFeaturesMapsSubTab(DisplayPane& pane)
     }
   } else if (selIsShapefile) {
     auto& ov = pane.shapefiles[selIdx - kNumBuiltinMaps];
-    float op = std::clamp(ov.opacity, 0.1f, 1.0f);
-    ImGui::SetNextItemWidth(ctrlW);
-    if (ImGui::SliderFloat("Opacity##mp_op", &op, 0.1f, 1.0f, "%.2f")) {
-      ov.opacity = std::clamp(op, 0.1f, 1.0f);
+    drawShapefileOverlayControls(ov, ctrlW, "ctrl_map", true);
+  }
+  ImGui::EndChild();
+}
+
+void wg_App::drawShapefileOverlayControls(ShapefileOverlay& ov, float ctrlW,
+                                          const char* idPrefix, bool showSourceLine,
+                                          bool allowPrefetch)
+{
+  ImGui::PushID(idPrefix ? idPrefix : "shp_ctrl");
+
+  float op = std::clamp(ov.opacity, 0.1f, 1.0f);
+  ImGui::SetNextItemWidth(ctrlW);
+  if (ImGui::SliderFloat("Opacity##mp_op", &op, 0.1f, 1.0f, "%.2f")) {
+    ov.opacity = std::clamp(op, 0.1f, 1.0f);
+  }
+
+  float col[3] = { ov.r, ov.g, ov.b };
+  ImGui::SetNextItemWidth(ctrlW);
+  if (ImGui::ColorEdit3("Map Color", col)) {
+    ov.r = col[0];
+    ov.g = col[1];
+    ov.b = col[2];
+  }
+
+  const RgMapShapeType shpType = myRenderer.getShapefileType(ov.url);
+  const bool isPoint = (shpType == RgMapShapeType::Point);
+  int lw = std::clamp(ov.lineWidth, 1, 5);
+  ImGui::SetNextItemWidth(ctrlW);
+  if (ImGui::InputInt(isPoint ? "Marker Size##mp_lw" : "Line Thickness##mp_lw", &lw, 1, 1)) {
+    ov.lineWidth = std::clamp(lw, 1, 5);
+  }
+
+  if (ov.url.empty()) {
+    ImGui::TextDisabled("Select a map to configure text overlay.");
+  } else {
+    const std::vector<std::string>* fields = myRenderer.getShapefileFields(ov.url);
+    if (!fields) {
+      if (allowPrefetch) {
+        myRenderer.prefetchShapefile(ov.url);
+        ImGui::TextDisabled("Text Overlay: Loading...");
+      } else if (myRenderer.isShapefileLoading(ov.url)) {
+        ImGui::TextDisabled("Text Overlay: Loading...");
+      } else {
+        if (ImGui::Button("Load DBF fields...##mp_load_dbf")) {
+          myRenderer.prefetchShapefile(ov.url);
+        }
+        if (ImGui::IsItemHovered()) {
+          ImGui::SetTooltip("Load shapefile header/geometry to inspect available Text Overlay DBF fields.");
+        }
+      }
+    } else if (!fields->empty()) {
+      const float checkW = ImGui::GetFrameHeight();
+      const float spacing = ImGui::GetStyle().ItemSpacing.x;
+      if (ImGui::Checkbox("##mp_lbl_on", &ov.showLabels)) {
+        if (ov.showLabels && ov.labelField.empty()) {
+          ov.labelField = pickDefaultLabelField(*fields);
+        }
+      }
+      if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("Quickly toggle text overlay labels on or off while keeping the chosen attribute.");
+      }
+      ImGui::SameLine();
+
+      const char* preview = ov.labelField.empty() ? "None" : ov.labelField.c_str();
+      ImGui::SetNextItemWidth(std::max(72.0f, ctrlW - checkW - spacing));
+      if (ImGui::BeginCombo("Text Overlay##mp_lbl", preview)) {
+        if (ImGui::Selectable("None", ov.labelField.empty())) {
+          ov.labelField.clear();
+          ov.showLabels = false;
+        }
+        if (ov.labelField.empty()) ImGui::SetItemDefaultFocus();
+        for (const std::string& f : *fields) {
+          const bool sel = (ov.labelField == f);
+          if (ImGui::Selectable(f.c_str(), sel)) {
+            ov.labelField = f;
+            ov.showLabels = true;
+          }
+          if (sel) ImGui::SetItemDefaultFocus();
+        }
+        ImGui::EndCombo();
+      }
+
+      if (ov.showLabels && !ov.labelField.empty()) {
+        if (isMapLabelsLoading(ov.url, ov.labelField)) {
+          ImGui::TextDisabled("Labels: loading...");
+        } else if (const CachedMapLabelSet* lbls = getOrRequestMapLabels(ov.url, ov.labelField)) {
+          ImGui::TextDisabled("Labels: %zu entries", lbls->items.size());
+        }
+      } else if (!ov.labelField.empty()) {
+        ImGui::TextDisabled("Labels: off (%s)", ov.labelField.c_str());
+      }
+    } else {
+      ImGui::TextDisabled("No DBF attributes available for text overlay.");
     }
-    float col[3] = { ov.r, ov.g, ov.b };
-    ImGui::SetNextItemWidth(ctrlW);
-    if (ImGui::ColorEdit3("Map Color", col)) {
-      ov.r = col[0];
-      ov.g = col[1];
-      ov.b = col[2];
-    }
+  }
+
+  if (showSourceLine && !ov.url.empty()) {
     ImGui::Spacing();
     ImGui::TextWrapped("Source: %s", ov.url.c_str());
   }
-  ImGui::EndChild();
+
+  ImGui::PopID();
 }
 
 void wg_App::drawSourcesTab(DisplayPane* pane)

@@ -140,7 +140,8 @@ std::vector<MapCatalogEntry> RgMockWebBackend::loadMapsCatalog()
 {
   return {
     { "earth", "Earth (Procedural)", "mock://earth.ppm", "mock://earth.ppm", 255, 255, 255 },
-    { "shp", "US Plains States & Range Rings", "mock://us_states.shp", "mock://us_states.shp", 230, 230, 180 }
+    { "shp", "US Plains States & Range Rings", "mock://us_states.shp", "mock://us_states.shp", 230, 230, 180 },
+    { "point", "Demo Plains Cities", "mock://cities.shp", "mock://cities.shp", 255, 220, 110 }
   };
 }
 
@@ -408,6 +409,18 @@ RequestId RgMockWebBackend::requestShapefile(const std::string& mapId)
   return myPendingQueue.back().id;
 }
 
+RequestId RgMockWebBackend::requestShapefileLabels(const std::string& mapId,
+                                                 const std::string& fieldName)
+{
+  PendingRequest item;
+  item.id = myNextRequestId++;
+  item.kind = PendingRequest::Kind::ShapefileLabels;
+  item.mapId = mapId;
+  item.fieldName = fieldName;
+  myPendingQueue.push_back(std::move(item));
+  return myPendingQueue.back().id;
+}
+
 void RgMockWebBackend::cancelRequest(RequestId reqId)
 {
   if (reqId != kInvalidRequestId) {
@@ -519,8 +532,16 @@ void RgMockWebBackend::poll(IDataBackendEvents& events)
         break;
       }
       case PendingRequest::Kind::Shapefile: {
-        RgPolylineSet polys = generateStatesPolylines();
+        RgPolylineSet polys = (req.mapId == "mock://cities.shp")
+          ? generateDemoCitiesPoints()
+          : generateStatesPolylines();
         events.onShapefileLoaded(req.id, req.mapId, !polys.empty(), std::move(polys));
+        break;
+      }
+      case PendingRequest::Kind::ShapefileLabels: {
+        RgMapLabelSet lbls = generateDemoLabels(req.mapId, req.fieldName);
+        events.onShapefileLabelsLoaded(req.id, req.mapId, req.fieldName, !lbls.empty(),
+                                       std::move(lbls));
         break;
       }
     }
@@ -719,6 +740,8 @@ RgEarthImage RgMockWebBackend::generateEarthImage() const
 RgPolylineSet RgMockWebBackend::generateStatesPolylines() const
 {
   RgPolylineSet out;
+  out.shapeType = RgMapShapeType::PolyLine;
+  out.dbfFields = { "STATE" };
 
   // Oklahoma (including Panhandle)
   pushPolyline(out, {
@@ -771,6 +794,55 @@ RgPolylineSet RgMockWebBackend::generateStatesPolylines() const
   pushCircleOverlay(out, kKtlxLatDeg, kKtlxLonDeg, 50.0, 64);
   pushCircleOverlay(out, kKtlxLatDeg, kKtlxLonDeg, 100.0, 72);
 
+  return out;
+}
+
+RgPolylineSet RgMockWebBackend::generateDemoCitiesPoints() const
+{
+  RgPolylineSet out;
+  out.shapeType = RgMapShapeType::Point;
+  out.dbfFields = { "CITY_NAME" };
+  out.points = {
+    { 35.4676f, -97.5164f }, // Oklahoma City
+    { 35.2226f, -97.4395f }, // Norman
+    { 35.3395f, -97.4867f }, // Moore
+    { 36.1540f, -95.9928f }, // Tulsa
+    { 34.6036f, -98.3959f }, // Lawton
+    { 35.6528f, -97.4781f }, // Edmond
+    { 37.6872f, -97.3301f }, // Wichita
+    { 32.7767f, -96.7970f }  // Dallas
+  };
+  return out;
+}
+
+RgMapLabelSet RgMockWebBackend::generateDemoLabels(const std::string& mapId,
+                                                   const std::string& fieldName) const
+{
+  RgMapLabelSet out;
+  if (mapId == "mock://cities.shp" && fieldName == "CITY_NAME") {
+    out.fieldName = "CITY_NAME";
+    out.labels = {
+      { 35.4676f, -97.5164f, "Oklahoma City" },
+      { 32.7767f, -96.7970f, "Dallas" },
+      { 36.1540f, -95.9928f, "Tulsa" },
+      { 37.6872f, -97.3301f, "Wichita" },
+      { 35.2226f, -97.4395f, "Norman" },
+      { 34.6036f, -98.3959f, "Lawton" },
+      { 35.3395f, -97.4867f, "Moore" },
+      { 35.6528f, -97.4781f, "Edmond" }
+    };
+  } else if (fieldName == "STATE") {
+    out.fieldName = "STATE";
+    out.labels = {
+      { 35.50f, -97.50f, "Oklahoma" },
+      { 38.50f, -98.30f, "Kansas" },
+      { 32.80f, -98.80f, "Texas" },
+      { 39.00f, -105.50f, "Colorado" },
+      { 34.50f, -106.00f, "New Mexico" },
+      { 34.80f, -92.30f, "Arkansas" },
+      { 38.50f, -92.50f, "Missouri" }
+    };
+  }
   return out;
 }
 

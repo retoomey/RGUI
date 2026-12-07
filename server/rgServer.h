@@ -55,6 +55,7 @@ private:
   void handleApiColorMap(rapio::WebMessage& w);
   void handleApiEarth(rapio::WebMessage& w);
   void handleApiMap(rapio::WebMessage& w);
+  void handleApiMapLabels(rapio::WebMessage& w);
   void handleStaticFile(rapio::WebMessage& w);
 
   static void sendJsonError(rapio::WebMessage& w, size_t status, const std::string& message);
@@ -84,6 +85,7 @@ private:
   std::unordered_map<std::string, std::string> myEarthPngCache;
   std::unordered_map<std::string, std::string> myEarthBinCache;
   std::unordered_map<std::string, std::string> myMapBinCache;
+  std::unordered_map<std::string, std::string> myMapLabelsBinCache;
 
   std::unique_ptr<boost::asio::signal_set> mySignalSet;
 };

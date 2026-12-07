@@ -314,7 +314,9 @@ RgJsonValue prefsToJson(const PrefState& state)
         jm.set("url", RgJsonValue::string(m.url));
         jm.set("visible", RgJsonValue::boolean(m.visible));
         jm.set("only", RgJsonValue::boolean(m.only));
-        jm.set("lineWidth", RgJsonValue::integer(m.lineWidth));
+        jm.set("lineWidth", RgJsonValue::integer(std::clamp(m.lineWidth, 1, 5)));
+        jm.set("labelField", RgJsonValue::string(m.labelField));
+        jm.set("showLabels", RgJsonValue::boolean(m.showLabels));
         jm.set("r", RgJsonValue::integer(m.r));
         jm.set("g", RgJsonValue::integer(m.g));
         jm.set("b", RgJsonValue::integer(m.b));
@@ -606,7 +608,9 @@ bool prefsFromJson(const RgJsonValue& root, PrefState& out)
           m.url = jm.get("url").asString("");
           m.visible = jm.get("visible").asBool(true);
           m.only = jm.get("only").asBool(false);
-          m.lineWidth = jm.get("lineWidth").asInt(1);
+          m.lineWidth = std::clamp(jm.get("lineWidth").asInt(1), 1, 5);
+          m.labelField = jm.get("labelField").asString("");
+          m.showLabels = jm.get("showLabels").asBool(!m.labelField.empty());
           m.r = static_cast<unsigned char>(std::clamp(jm.get("r").asInt(255), 0, 255));
           m.g = static_cast<unsigned char>(std::clamp(jm.get("g").asInt(255), 0, 255));
           m.b = static_cast<unsigned char>(std::clamp(jm.get("b").asInt(255), 0, 255));

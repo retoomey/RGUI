@@ -173,6 +173,21 @@ export RAPIO_CONFIG_LOCATION=/path/to/RAPIOConfig
 
 Once running, open `http://127.0.0.1:8080/` in a WebGL2-capable browser (or `http://127.0.0.1:8080/?mock=1` for the self-contained mock dataset).
 
+## Maps & Shapefiles
+
+A pre-validated map bundle containing `maps/maps.xml` (143 entries), Earth base textures (`earth_1024.ppm`, `earth_2048.ppm`, `earth_2400.ppm`), and 142 WGS84 ESRI shapefiles is available as a GitHub release:
+
+- **[maps-v1.0.tar.gz](https://github.com/retoomey/RGUI/releases/download/maps-v1.0/maps-v1.0.tar.gz)**
+
+Download and unpack the archive (extracts cleanly into a single top-level `RGUIMAPS/` directory):
+
+```bash
+curl -LO https://github.com/retoomey/RGUI/releases/download/maps-v1.0/maps-v1.0.tar.gz
+tar -xzf maps-v1.0.tar.gz
+```
+
+See `RGUIMAPS/README.txt` inside the extracted archive for full installation instructions (installing into `~/w2config` or `RAPIOConfig`, or configuring `W2_CONFIG_LOCATION` / `RAPIO_CONFIG_LOCATION`) and details on RAPIO's configuration search order.
+
 ## Third-Party Requirements and External Libraries
 
 - **RAPIO**: Core data I/O, colormaps, `RAPIOProgram`, and `WebServer` (from the sibling `RAPIO` installation).
@@ -190,3 +205,9 @@ Once running, open `http://127.0.0.1:8080/` in a WebGL2-capable browser (or `htt
 ![RGUI Vertical Slice](images/rgui002.png?raw=true "RAPIO GUI 2D and 3D Vertical Slice")
 * RAPIO GUI (RGUI) synchronized multi-pane view comparing May 4, 1999 KTLX Reflectivity and Velocity with linked cursor readouts
 ![RGUI Synchronized Multi-Pane View](images/rgui003.png?raw=true "RAPIO GUI Synchronized Reflectivity and Velocity Panes")
+* RAPIO GUI (RGUI) 3D Earth horizon view of May 4, 1999 KTLX Reflectivity with custom red theme, top color key, and HUD Loop Bar controls
+![RGUI 3D Horizon View and Loop Bar](images/rgui004.png?raw=true "RAPIO GUI 3D Horizon View and Loop Bar")
+* RAPIO GUI (RGUI) multi-pane docking layout showing a main 3D KTLX Reflectivity view alongside multiple 3D Earth camera perspectives
+![RGUI Multi-Pane 3D Earth Layout](images/rgui005.png?raw=true "RAPIO GUI Multi-Pane 3D Earth Layout")
+* RAPIO GUI (RGUI) WebAssembly/WebGL2 browser client showing May 4, 1999 KTLX Reflectivity with labeled Oklahoma county boundaries, the May 3, 1999 tornado damage tracks, and the interactive Add Map Overlay browser with live shapefile preview
+![RGUI Web Client and Add Map Overlay Dialog](images/rgui006.png?raw=true "RAPIO GUI Web Client and Add Map Overlay Dialog")

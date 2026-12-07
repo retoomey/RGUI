@@ -47,6 +47,7 @@ struct RenderMapLayer
   float g = 1.0f;
   float b = 1.0f;
   float opacity = 1.0f;
+  int lineWidth = 1;
 };
 
 struct SliceMeshData
@@ -111,6 +112,21 @@ struct RenderPaneParams
   float llgGridColor[4] = { 1.0f, 1.0f, 1.0f, 0.85f };
 };
 
+struct ShapefileBounds
+{
+  bool valid = false;
+  RgMapShapeType shapeType = RgMapShapeType::Unknown;
+  float minLat = 0.0f;
+  float maxLat = 0.0f;
+  float minLon = 0.0f;
+  float maxLon = 0.0f;
+  float centerLat = 0.0f;
+  float centerLon = 0.0f;
+  float spanLonDeg = 0.0f;
+  size_t totalSegments = 0;
+  size_t totalPoints = 0;
+};
+
 class wg_Renderer
 {
 public:
@@ -126,6 +142,11 @@ public:
                             bool ok, RgEarthImage&& img);
   void onShapefileLoaded(RequestId reqId, const std::string& mapId,
                          bool ok, RgPolylineSet&& polylines);
+  void prefetchShapefile(const std::string& shpPath);
+  const std::vector<std::string>* getShapefileFields(const std::string& shpPath) const;
+  RgMapShapeType getShapefileType(const std::string& shpPath) const;
+  const ShapefileBounds* getShapefileBounds(const std::string& shpPath) const;
+  bool isShapefileLoading(const std::string& shpPath) const;
 
   void renderPane(PaneFBO& fbo, const RenderPaneParams& params);
 
@@ -213,8 +234,13 @@ private:
   struct ShapefileGPU
   {
     std::string path;
+    RgMapShapeType shapeType = RgMapShapeType::Unknown;
+    std::vector<std::string> dbfFields;
+    ShapefileBounds bounds;
     sg_buffer vbuf = {0};
     int vertCount = 0;
+    sg_buffer pointVbuf = {0};
+    int pointCount = 0;
     bool valid = false;
   };
 
@@ -251,6 +277,12 @@ private:
   sg_pipeline myLinePip = {0};
   sg_shader myThickLineShader = {0};
   sg_pipeline myThickLinePip = {0};
+  sg_pipeline myInstThickLinePip = {0};
+  sg_buffer myLineQuadVbuf = {0};
+
+  sg_shader myMapPointShader = {0};
+  sg_pipeline myMapPointPip = {0};
+  sg_buffer myPointQuadVbuf = {0};
 
   sg_shader myStippleShader = {0};
   sg_pipeline myStipplePip = {0};

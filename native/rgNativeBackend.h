@@ -56,6 +56,8 @@ public:
   RequestId requestVolume(const RgVolumeRequest& req) override;
   RequestId requestEarthTexture(const std::string& mapId) override;
   RequestId requestShapefile(const std::string& mapId) override;
+  RequestId requestShapefileLabels(const std::string& mapId,
+                                   const std::string& fieldName) override;
   void cancelRequest(RequestId reqId) override;
   void poll(IDataBackendEvents& events) override;
 
@@ -67,7 +69,8 @@ private:
       Product,
       Volume,
       EarthTexture,
-      Shapefile
+      Shapefile,
+      ShapefileLabels
     };
 
     RequestId id = kInvalidRequestId;
@@ -85,6 +88,7 @@ private:
 
     // Map fields
     std::string mapId;
+    std::string fieldName;
   };
 
   struct CompletedEvent
@@ -101,8 +105,10 @@ private:
     RgVolumeLoadResult volumeResult;
 
     std::string mapId;
+    std::string fieldName;
     RgEarthImage earthImg;
     RgPolylineSet polylines;
+    RgMapLabelSet mapLabels;
   };
 
   void workerLoop();

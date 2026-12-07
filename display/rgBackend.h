@@ -104,6 +104,9 @@ public:
                                     bool ok, RgEarthImage&& img) {}
   virtual void onShapefileLoaded(RequestId reqId, const std::string& mapId,
                                  bool ok, RgPolylineSet&& polylines) {}
+  virtual void onShapefileLabelsLoaded(RequestId reqId, const std::string& mapId,
+                                       const std::string& fieldName, bool ok,
+                                       RgMapLabelSet&& labels) {}
 };
 
 class IDataBackend
@@ -144,6 +147,8 @@ public:
   virtual RequestId requestVolume(const RgVolumeRequest& req) = 0;
   virtual RequestId requestEarthTexture(const std::string& mapId) = 0;
   virtual RequestId requestShapefile(const std::string& mapId) = 0;
+  virtual RequestId requestShapefileLabels(const std::string& mapId,
+                                           const std::string& fieldName) = 0;
   virtual void cancelRequest(RequestId reqId) = 0;
   virtual void poll(IDataBackendEvents& events) = 0;
 };

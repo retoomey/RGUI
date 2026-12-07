@@ -9,6 +9,93 @@
 namespace w2sdl
 {
 
+void wg_App::drawMapLabelsOverlay(ImDrawList* dl, const std::vector<ShapefileOverlay>& shapefiles,
+                                  const wg_Camera& cam, ImVec2 imgPos, ImVec2 imgSize,
+                                  size_t maxLabelsPerMap)
+{
+  if (!dl || imgSize.x <= 1.0f || imgSize.y <= 1.0f) return;
+  const float aspect = imgSize.x / imgSize.y;
+
+  struct PlacedMapLabel
+  {
+    float x0, y0, x1, y1;
+    float cx, cy;
+    const std::string* text;
+  };
+  std::vector<PlacedMapLabel> placedMapLabels;
+  const Mat4d vpMat = cam.viewProjMatrix(aspect);
+  const Vec3d eyePos = cam.eyePos();
+  const Vec3d viewFrom = (eyePos - cam.refPos()).unit();
+  const bool flat = cam.isFlatProjection();
+
+  for (const auto& ov : shapefiles) {
+    if (!ov.visible || !ov.showLabels || ov.labelField.empty()) continue;
+    const CachedMapLabelSet* lbls = getOrRequestMapLabels(ov.url, ov.labelField);
+    if (!lbls || lbls->items.empty()) continue;
+
+    const bool isPoint = (myRenderer.getShapefileType(ov.url) == RgMapShapeType::Point);
+    const ImU32 lblCol = IM_COL32(
+      static_cast<unsigned int>(std::lround(std::clamp(ov.r, 0.0f, 1.0f) * 255.0f)),
+      static_cast<unsigned int>(std::lround(std::clamp(ov.g, 0.0f, 1.0f) * 255.0f)),
+      static_cast<unsigned int>(std::lround(std::clamp(ov.b, 0.0f, 1.0f) * 255.0f)),
+      static_cast<unsigned int>(std::lround(std::clamp(ov.opacity, 0.1f, 1.0f) * 255.0f)));
+
+    size_t drawnForMap = 0;
+    for (const auto& item : lbls->items) {
+      if (drawnForMap >= maxLabelsPerMap) break;
+      if (flat) {
+        if (viewFrom.dot(item.unitDir) <= 0.0) continue;
+      } else {
+        if ((eyePos - item.ecef).dot(item.unitDir) <= 0.0) continue;
+      }
+
+      double ox = 0.0, oy = 0.0, oz = 0.0, ow = 0.0;
+      vpMat.transformPoint(item.ecef.x, item.ecef.y, item.ecef.z, 1.0, ox, oy, oz, ow);
+      if (ow <= 1e-6) continue;
+      const double ndcX = ox / ow;
+      const double ndcY = oy / ow;
+      const double ndcZ = oz / ow;
+      if (ndcZ < -1.0 || ndcZ > 1.0) continue;
+
+      const float sx = imgPos.x + static_cast<float>((ndcX * 0.5 + 0.5) * imgSize.x);
+      const float sy = imgPos.y + static_cast<float>((0.5 - ndcY * 0.5) * imgSize.y);
+      if (sx < imgPos.x - 40.0f || sx > imgPos.x + imgSize.x + 40.0f ||
+          sy < imgPos.y - 20.0f || sy > imgPos.y + imgSize.y + 20.0f) {
+        continue;
+      }
+
+      const ImVec2 tSz = ImGui::CalcTextSize(item.text.c_str());
+      const float px = sx - tSz.x * 0.5f;
+      const float py = isPoint ? (sy - tSz.y - 5.0f) : (sy - tSz.y * 0.5f);
+      const float rx0 = px - 4.0f;
+      const float ry0 = py - 2.0f;
+      const float rx1 = px + tSz.x + 4.0f;
+      const float ry1 = py + tSz.y + 2.0f;
+
+      bool blocked = false;
+      for (const PlacedMapLabel& prev : placedMapLabels) {
+        if (rx0 < prev.x1 && rx1 > prev.x0 && ry0 < prev.y1 && ry1 > prev.y0) {
+          blocked = true;
+          break;
+        }
+        if (prev.text && *prev.text == item.text) {
+          const float dx = sx - prev.cx;
+          const float dy = sy - prev.cy;
+          if (dx * dx + dy * dy < 110.0f * 110.0f) {
+            blocked = true;
+            break;
+          }
+        }
+      }
+      if (blocked) continue;
+
+      placedMapLabels.push_back({ rx0, ry0, rx1, ry1, sx, sy, &item.text });
+      drawOutlinedText(dl, ImVec2(px, py), lblCol, item.text.c_str());
+      ++drawnForMap;
+    }
+  }
+}
+
 void wg_App::drawOutlinedText(ImDrawList* dl, const ImVec2& pos, ImU32 color, const char* text)
 {
   const unsigned int colA = (color >> IM_COL32_A_SHIFT) & 0xFFu;
@@ -807,6 +894,8 @@ void wg_App::drawDockSpaceAndPanes()
           }
         }
       }
+      // Shapefile DBF text overlays (decluttered in screen space)
+      drawMapLabelsOverlay(dl, pane.shapefiles, pane.camera, imgPos, imgSize, 250);
       if (pane.showStatusText) {
         const bool isSnapshotFrame = myPendingSnapshot.active && myPendingSnapshot.paneId == pane.id;
         const std::string& rawPat = (isSnapshotFrame && myStatusTextPrefs.overrideSnapshot &&

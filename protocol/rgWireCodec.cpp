@@ -717,13 +717,23 @@ bool rgEncodePolylinesBinary(const RgPolylineSet& polylines, std::vector<uint8_t
 {
   BinWriter w;
   w.writeBytes("RGPL", 4);
-  w.writeU32(kWireVersion);
+  w.writeU32(2u);
+  w.writeU8(static_cast<uint8_t>(polylines.shapeType));
   w.writeU32(static_cast<uint32_t>(polylines.segments.size()));
   for (const auto& s : polylines.segments) {
     w.writeF32(s.latA);
     w.writeF32(s.lonA);
     w.writeF32(s.latB);
     w.writeF32(s.lonB);
+  }
+  w.writeU32(static_cast<uint32_t>(polylines.points.size()));
+  for (const auto& p : polylines.points) {
+    w.writeF32(p.lat);
+    w.writeF32(p.lon);
+  }
+  w.writeU32(static_cast<uint32_t>(polylines.dbfFields.size()));
+  for (const auto& f : polylines.dbfFields) {
+    w.writeString(f);
   }
   return rgGzipCompress(w.buf.data(), w.buf.size(), outGz);
 }
@@ -739,10 +749,29 @@ bool rgDecodePolylinesBinary(const uint8_t* data, size_t size, RgPolylineSet& ou
   BinReader r(ptr, len);
   char magic[4] = {};
   uint32_t ver = 0;
-  uint32_t nSegs = 0;
   if (!r.readBytes(magic, 4) || std::memcmp(magic, "RGPL", 4) != 0 ||
-      !r.readU32(ver) || ver != kWireVersion ||
-      !r.readU32(nSegs) || nSegs > 10000000u ||
+      !r.readU32(ver) || (ver != 1u && ver != 2u)) {
+    return false;
+  }
+
+  if (ver == 2u) {
+    uint8_t st = 0;
+    if (!r.readU8(st)) return false;
+    if (st == static_cast<uint8_t>(RgMapShapeType::Point)) {
+      outPolylines.shapeType = RgMapShapeType::Point;
+    } else if (st == static_cast<uint8_t>(RgMapShapeType::PolyLine)) {
+      outPolylines.shapeType = RgMapShapeType::PolyLine;
+    } else if (st == static_cast<uint8_t>(RgMapShapeType::Polygon)) {
+      outPolylines.shapeType = RgMapShapeType::Polygon;
+    } else {
+      outPolylines.shapeType = RgMapShapeType::Unknown;
+    }
+  } else {
+    outPolylines.shapeType = RgMapShapeType::PolyLine;
+  }
+
+  uint32_t nSegs = 0;
+  if (!r.readU32(nSegs) || nSegs > 10000000u ||
       !r.has(static_cast<size_t>(nSegs) * 16)) {
     return false;
   }
@@ -751,6 +780,78 @@ bool rgDecodePolylinesBinary(const uint8_t* data, size_t size, RgPolylineSet& ou
     auto& s = outPolylines.segments[i];
     if (!r.readF32(s.latA) || !r.readF32(s.lonA) ||
         !r.readF32(s.latB) || !r.readF32(s.lonB)) {
+      return false;
+    }
+  }
+
+  if (ver == 2u) {
+    uint32_t nPts = 0;
+    if (!r.readU32(nPts) || nPts > 2000000u ||
+        !r.has(static_cast<size_t>(nPts) * 8)) {
+      return false;
+    }
+    outPolylines.points.resize(nPts);
+    for (uint32_t i = 0; i < nPts; ++i) {
+      if (!r.readF32(outPolylines.points[i].lat) || !r.readF32(outPolylines.points[i].lon)) {
+        return false;
+      }
+    }
+
+    uint32_t nFields = 0;
+    if (!r.readU32(nFields) || nFields > 1024u) {
+      return false;
+    }
+    outPolylines.dbfFields.resize(nFields);
+    for (uint32_t i = 0; i < nFields; ++i) {
+      if (!r.readString(outPolylines.dbfFields[i])) {
+        return false;
+      }
+    }
+  }
+
+  return r.atEnd();
+}
+
+bool rgEncodeMapLabelsBinary(const RgMapLabelSet& labels, std::vector<uint8_t>& outGz)
+{
+  BinWriter w;
+  w.writeBytes("RGLB", 4);
+  w.writeU32(1u);
+  w.writeString(labels.fieldName);
+  w.writeU32(static_cast<uint32_t>(labels.labels.size()));
+  for (const auto& lbl : labels.labels) {
+    w.writeF32(lbl.lat);
+    w.writeF32(lbl.lon);
+    w.writeString(lbl.text);
+  }
+  return rgGzipCompress(w.buf.data(), w.buf.size(), outGz);
+}
+
+bool rgDecodeMapLabelsBinary(const uint8_t* data, size_t size, RgMapLabelSet& outLabels)
+{
+  outLabels = RgMapLabelSet{};
+  std::vector<uint8_t> raw;
+  const uint8_t* ptr = nullptr;
+  size_t len = 0;
+  if (!unwrapPayload(data, size, raw, ptr, len)) return false;
+
+  BinReader r(ptr, len);
+  char magic[4] = {};
+  uint32_t ver = 0;
+  if (!r.readBytes(magic, 4) || std::memcmp(magic, "RGLB", 4) != 0 ||
+      !r.readU32(ver) || ver != 1u ||
+      !r.readString(outLabels.fieldName)) {
+    return false;
+  }
+
+  uint32_t nLabels = 0;
+  if (!r.readU32(nLabels) || nLabels > 500000u) {
+    return false;
+  }
+  outLabels.labels.resize(nLabels);
+  for (uint32_t i = 0; i < nLabels; ++i) {
+    auto& lbl = outLabels.labels[i];
+    if (!r.readF32(lbl.lat) || !r.readF32(lbl.lon) || !r.readString(lbl.text)) {
       return false;
     }
   }

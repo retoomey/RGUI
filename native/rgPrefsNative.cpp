@@ -945,6 +945,11 @@ bool wg_Prefs::load(const std::string& customPath, PrefState& outState)
                 readAttrBool(obj, "visible", pm.visible);
                 readAttrBool(obj, "only", pm.only);
                 readAttrInt(obj, "line", pm.lineWidth);
+                pm.lineWidth = std::clamp(pm.lineWidth, 1, 5);
+                readAttrString(obj, "label_field", pm.labelField);
+                if (!readAttrBool(obj, "show_labels", pm.showLabels)) {
+                  pm.showLabels = !pm.labelField.empty();
+                }
                 int ir = 255, ig = 255, ib = 255;
                 if (readAttrInt(obj, "red", ir)) pm.r = static_cast<unsigned char>(ir);
                 if (readAttrInt(obj, "green", ig)) pm.g = static_cast<unsigned char>(ig);
@@ -1076,7 +1081,13 @@ bool wg_Prefs::save(const PrefState& state)
       mo.put("<xmlattr>.blue", int(m.b));
       mo.put("<xmlattr>.green", int(m.g));
       mo.put("<xmlattr>.group", "maps");
-      mo.put("<xmlattr>.line", m.lineWidth);
+      if (!m.labelField.empty()) {
+        mo.put("<xmlattr>.label_field", m.labelField);
+      }
+      if (!m.labelField.empty() || m.showLabels) {
+        mo.put("<xmlattr>.show_labels", m.showLabels ? "true" : "false");
+      }
+      mo.put("<xmlattr>.line", std::clamp(m.lineWidth, 1, 5));
       mo.put("<xmlattr>.name", m.name);
       mo.put("<xmlattr>.only", m.only ? "true" : "false");
       mo.put("<xmlattr>.opacity", formatFloat(std::clamp(m.opacity, 0.1f, 1.0f), "%.3f"));

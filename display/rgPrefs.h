@@ -25,6 +25,8 @@ struct PrefMapObject
   unsigned char g = 255;
   unsigned char b = 255;
   float opacity = 1.0f;
+  std::string labelField;
+  bool showLabels = false;
 };
 
 struct PrefProductObject

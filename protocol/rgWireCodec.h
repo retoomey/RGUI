@@ -57,6 +57,9 @@ bool rgDecodeVolumeBinary(const uint8_t* data, size_t size, bool& outUnchanged, 
 bool rgEncodePolylinesBinary(const RgPolylineSet& polylines, std::vector<uint8_t>& outGz);
 bool rgDecodePolylinesBinary(const uint8_t* data, size_t size, RgPolylineSet& outPolylines);
 
+bool rgEncodeMapLabelsBinary(const RgMapLabelSet& labels, std::vector<uint8_t>& outGz);
+bool rgDecodeMapLabelsBinary(const uint8_t* data, size_t size, RgMapLabelSet& outLabels);
+
 bool rgEncodeEarthImageBinary(const RgEarthImage& img, std::vector<uint8_t>& outGz);
 bool rgDecodeEarthImageBinary(const uint8_t* data, size_t size, RgEarthImage& outImg);
 

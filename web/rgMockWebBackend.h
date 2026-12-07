@@ -55,6 +55,8 @@ public:
   RequestId requestVolume(const RgVolumeRequest& req) override;
   RequestId requestEarthTexture(const std::string& mapId) override;
   RequestId requestShapefile(const std::string& mapId) override;
+  RequestId requestShapefileLabels(const std::string& mapId,
+                                   const std::string& fieldName) override;
   void cancelRequest(RequestId reqId) override;
   void poll(IDataBackendEvents& events) override;
 
@@ -78,7 +80,8 @@ private:
       Product,
       Volume,
       Earth,
-      Shapefile
+      Shapefile,
+      ShapefileLabels
     };
     RequestId id = kInvalidRequestId;
     Kind kind = Kind::Product;
@@ -86,6 +89,7 @@ private:
     RecordEntry entry;
     RgVolumeRequest volumeReq;
     std::string mapId;
+    std::string fieldName;
   };
 
   void populateDemoCatalog(MockSource& src);
@@ -100,6 +104,8 @@ private:
   std::shared_ptr<RgGridData> generateCompositeGrid(int timeIdx) const;
   RgEarthImage generateEarthImage() const;
   RgPolylineSet generateStatesPolylines() const;
+  RgPolylineSet generateDemoCitiesPoints() const;
+  RgMapLabelSet generateDemoLabels(const std::string& mapId, const std::string& fieldName) const;
 
   std::vector<MockSource> mySources;
   std::deque<PendingRequest> myPendingQueue;

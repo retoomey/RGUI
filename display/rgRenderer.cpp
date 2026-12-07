@@ -54,6 +54,12 @@ struct FsOrbitParams
   float u_phase[4]; // satPhase, trailLen, dashCount, 0
 };
 
+struct QuadCorner
+{
+  float a;
+  float b;
+};
+
 #ifdef __EMSCRIPTEN__
 
 const char* kTexVS = R"(#version 300 es
@@ -131,6 +137,43 @@ void main() {
   vec4 c = mix(c0, c1, a_end);
   c.xy += normal * a_side * (u_line_params.z * 0.5) * (2.0 / vp) * c.w;
   gl_Position = c;
+}
+)";
+
+const char* kMapPointVS = R"(#version 300 es
+precision highp float;
+uniform mat4 u_mvp;
+uniform vec4 u_point_params;
+layout(location=0) in vec2 a_corner;
+layout(location=1) in vec3 a_pos;
+out vec2 v_uv;
+void main() {
+  vec4 clip = u_mvp * vec4(a_pos, 1.0);
+  if (clip.w <= 1e-4) {
+    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+    v_uv = vec2(0.0);
+    return;
+  }
+  vec2 vp = max(u_point_params.xy, vec2(1.0));
+  clip.xy += a_corner * u_point_params.z * (2.0 / vp) * clip.w;
+  v_uv = a_corner;
+  gl_Position = clip;
+}
+)";
+
+const char* kMapPointFS = R"(#version 300 es
+precision highp float;
+uniform vec4 u_tint;
+in vec2 v_uv;
+out vec4 frag_color;
+void main() {
+  float r2 = dot(v_uv, v_uv);
+  if (r2 > 1.0) discard;
+  if (r2 > 0.48) {
+    frag_color = vec4(0.0, 0.0, 0.0, u_tint.a * 0.92);
+  } else {
+    frag_color = u_tint;
+  }
 }
 )";
 
@@ -392,6 +435,41 @@ void main() {
   vec4 c = mix(c0, c1, a_end);
   c.xy += normal * a_side * (u_line_params.z * 0.5) * (2.0 / vp) * c.w;
   gl_Position = c;
+}
+)";
+
+const char* kMapPointVS = R"(#version 330
+uniform mat4 u_mvp;
+uniform vec4 u_point_params;
+layout(location=0) in vec2 a_corner;
+layout(location=1) in vec3 a_pos;
+out vec2 v_uv;
+void main() {
+  vec4 clip = u_mvp * vec4(a_pos, 1.0);
+  if (clip.w <= 1e-4) {
+    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+    v_uv = vec2(0.0);
+    return;
+  }
+  vec2 vp = max(u_point_params.xy, vec2(1.0));
+  clip.xy += a_corner * u_point_params.z * (2.0 / vp) * clip.w;
+  v_uv = a_corner;
+  gl_Position = clip;
+}
+)";
+
+const char* kMapPointFS = R"(#version 330
+uniform vec4 u_tint;
+in vec2 v_uv;
+out vec4 frag_color;
+void main() {
+  float r2 = dot(v_uv, v_uv);
+  if (r2 > 1.0) discard;
+  if (r2 > 0.48) {
+    frag_color = vec4(0.0, 0.0, 0.0, u_tint.a * 0.92);
+  } else {
+    frag_color = u_tint;
+  }
 }
 )";
 
@@ -795,6 +873,107 @@ bool wg_Renderer::init(IDataBackend* backend)
   tlpd.label = "wg_thick_line_pip";
   myThickLinePip = sg_make_pipeline(&tlpd);
 
+  // Instanced thick-line pipeline for shapefile overlays (reuses VertexPos line segment buffers)
+  static const QuadCorner kLineQuadVerts[6] = {
+    { -1.0f, 0.0f }, {  1.0f, 0.0f }, {  1.0f, 1.0f },
+    { -1.0f, 0.0f }, {  1.0f, 1.0f }, { -1.0f, 1.0f }
+  };
+  sg_buffer_desc lqbd = {};
+  lqbd.usage.vertex_buffer = true;
+  lqbd.data = sg_range{kLineQuadVerts, sizeof(kLineQuadVerts)};
+  lqbd.label = "wg_line_quad_vb";
+  myLineQuadVbuf = sg_make_buffer(&lqbd);
+
+  sg_pipeline_desc itlpd = {};
+  itlpd.shader = myThickLineShader;
+  itlpd.layout.buffers[0].stride = sizeof(QuadCorner);
+  itlpd.layout.buffers[0].step_func = SG_VERTEXSTEP_PER_VERTEX;
+  itlpd.layout.buffers[0].step_rate = 1;
+  itlpd.layout.buffers[1].stride = sizeof(VertexPos) * 2;
+  itlpd.layout.buffers[1].step_func = SG_VERTEXSTEP_PER_INSTANCE;
+  itlpd.layout.buffers[1].step_rate = 1;
+  itlpd.layout.attrs[0].buffer_index = 1;
+  itlpd.layout.attrs[0].offset = 0;
+  itlpd.layout.attrs[0].format = SG_VERTEXFORMAT_FLOAT3;
+  itlpd.layout.attrs[1].buffer_index = 1;
+  itlpd.layout.attrs[1].offset = sizeof(VertexPos);
+  itlpd.layout.attrs[1].format = SG_VERTEXFORMAT_FLOAT3;
+  itlpd.layout.attrs[2].buffer_index = 0;
+  itlpd.layout.attrs[2].offset = offsetof(QuadCorner, a);
+  itlpd.layout.attrs[2].format = SG_VERTEXFORMAT_FLOAT;
+  itlpd.layout.attrs[3].buffer_index = 0;
+  itlpd.layout.attrs[3].offset = offsetof(QuadCorner, b);
+  itlpd.layout.attrs[3].format = SG_VERTEXFORMAT_FLOAT;
+  itlpd.primitive_type = SG_PRIMITIVETYPE_TRIANGLES;
+  itlpd.cull_mode = SG_CULLMODE_NONE;
+  itlpd.depth.pixel_format = SG_PIXELFORMAT_DEPTH_STENCIL;
+  itlpd.depth.compare = SG_COMPAREFUNC_LESS_EQUAL;
+  itlpd.depth.write_enabled = false;
+  itlpd.color_count = 1;
+  itlpd.colors[0].pixel_format = SG_PIXELFORMAT_RGBA8;
+  itlpd.colors[0].blend.enabled = true;
+  itlpd.colors[0].blend.src_factor_rgb = SG_BLENDFACTOR_SRC_ALPHA;
+  itlpd.colors[0].blend.dst_factor_rgb = SG_BLENDFACTOR_ONE_MINUS_SRC_ALPHA;
+  itlpd.sample_count = 1;
+  itlpd.label = "wg_inst_thick_line_pip";
+  myInstThickLinePip = sg_make_pipeline(&itlpd);
+
+  // Instanced point-marker shader & pipeline for ESRI_Point shapefiles
+  static const QuadCorner kPointQuadVerts[6] = {
+    { -1.0f, -1.0f }, {  1.0f, -1.0f }, {  1.0f,  1.0f },
+    { -1.0f, -1.0f }, {  1.0f,  1.0f }, { -1.0f,  1.0f }
+  };
+  sg_buffer_desc pqbd = {};
+  pqbd.usage.vertex_buffer = true;
+  pqbd.data = sg_range{kPointQuadVerts, sizeof(kPointQuadVerts)};
+  pqbd.label = "wg_point_quad_vb";
+  myPointQuadVbuf = sg_make_buffer(&pqbd);
+
+  sg_shader_desc mpsd = {};
+  mpsd.vertex_func.source = kMapPointVS;
+  mpsd.fragment_func.source = kMapPointFS;
+  mpsd.attrs[0].glsl_name = "a_corner";
+  mpsd.attrs[0].base_type = SG_SHADERATTRBASETYPE_FLOAT;
+  mpsd.attrs[1].glsl_name = "a_pos";
+  mpsd.attrs[1].base_type = SG_SHADERATTRBASETYPE_FLOAT;
+  mpsd.uniform_blocks[0].stage = SG_SHADERSTAGE_VERTEX;
+  mpsd.uniform_blocks[0].size = sizeof(VsThickLineParams);
+  mpsd.uniform_blocks[0].glsl_uniforms[0] = { SG_UNIFORMTYPE_MAT4, 1, "u_mvp" };
+  mpsd.uniform_blocks[0].glsl_uniforms[1] = { SG_UNIFORMTYPE_FLOAT4, 1, "u_point_params" };
+  mpsd.uniform_blocks[1].stage = SG_SHADERSTAGE_FRAGMENT;
+  mpsd.uniform_blocks[1].size = sizeof(FsTintParams);
+  mpsd.uniform_blocks[1].glsl_uniforms[0] = { SG_UNIFORMTYPE_FLOAT4, 1, "u_tint" };
+  mpsd.label = "wg_map_point_shader";
+  myMapPointShader = sg_make_shader(&mpsd);
+
+  sg_pipeline_desc mppd = {};
+  mppd.shader = myMapPointShader;
+  mppd.layout.buffers[0].stride = sizeof(QuadCorner);
+  mppd.layout.buffers[0].step_func = SG_VERTEXSTEP_PER_VERTEX;
+  mppd.layout.buffers[0].step_rate = 1;
+  mppd.layout.buffers[1].stride = sizeof(VertexPos);
+  mppd.layout.buffers[1].step_func = SG_VERTEXSTEP_PER_INSTANCE;
+  mppd.layout.buffers[1].step_rate = 1;
+  mppd.layout.attrs[0].buffer_index = 0;
+  mppd.layout.attrs[0].offset = 0;
+  mppd.layout.attrs[0].format = SG_VERTEXFORMAT_FLOAT2;
+  mppd.layout.attrs[1].buffer_index = 1;
+  mppd.layout.attrs[1].offset = 0;
+  mppd.layout.attrs[1].format = SG_VERTEXFORMAT_FLOAT3;
+  mppd.primitive_type = SG_PRIMITIVETYPE_TRIANGLES;
+  mppd.cull_mode = SG_CULLMODE_NONE;
+  mppd.depth.pixel_format = SG_PIXELFORMAT_DEPTH_STENCIL;
+  mppd.depth.compare = SG_COMPAREFUNC_LESS_EQUAL;
+  mppd.depth.write_enabled = false;
+  mppd.color_count = 1;
+  mppd.colors[0].pixel_format = SG_PIXELFORMAT_RGBA8;
+  mppd.colors[0].blend.enabled = true;
+  mppd.colors[0].blend.src_factor_rgb = SG_BLENDFACTOR_SRC_ALPHA;
+  mppd.colors[0].blend.dst_factor_rgb = SG_BLENDFACTOR_ONE_MINUS_SRC_ALPHA;
+  mppd.sample_count = 1;
+  mppd.label = "wg_map_point_pip";
+  myMapPointPip = sg_make_pipeline(&mppd);
+
   // Animated stipple outline shader & pipeline
   sg_shader_desc ssd = {};
   ssd.vertex_func.source = kStippleVS;
@@ -897,10 +1076,15 @@ void wg_Renderer::shutdown()
   sg_destroy_pipeline(myProdDepthPip);
   sg_destroy_pipeline(myLinePip);
   sg_destroy_pipeline(myThickLinePip);
+  sg_destroy_pipeline(myInstThickLinePip);
+  sg_destroy_pipeline(myMapPointPip);
   sg_destroy_pipeline(myStipplePip);
+  sg_destroy_buffer(myLineQuadVbuf);
+  sg_destroy_buffer(myPointQuadVbuf);
   sg_destroy_shader(myTexShader);
   sg_destroy_shader(myLineShader);
   sg_destroy_shader(myThickLineShader);
+  sg_destroy_shader(myMapPointShader);
   sg_destroy_shader(myStippleShader);
   myInitialized = false;
 }
@@ -1068,6 +1252,7 @@ void wg_Renderer::retireAllProducts()
 void wg_Renderer::destroyShapefile(ShapefileGPU& s)
 {
   if (s.vbuf.id != SG_INVALID_ID) sg_destroy_buffer(s.vbuf);
+  if (s.pointVbuf.id != SG_INVALID_ID) sg_destroy_buffer(s.pointVbuf);
   s = ShapefileGPU{};
 }
 
@@ -1691,6 +1876,44 @@ const wg_Renderer::ShapefileGPU* wg_Renderer::getOrCreateShapefile(const std::st
   return nullptr;
 }
 
+void wg_Renderer::prefetchShapefile(const std::string& shpPath)
+{
+  if (!myInitialized || shpPath.empty()) return;
+  (void)getOrCreateShapefile(shpPath);
+}
+
+const std::vector<std::string>* wg_Renderer::getShapefileFields(const std::string& shpPath) const
+{
+  auto it = myShapefileCache.find(shpPath);
+  if (it != myShapefileCache.end() && it->second.valid) {
+    return &it->second.dbfFields;
+  }
+  return nullptr;
+}
+
+RgMapShapeType wg_Renderer::getShapefileType(const std::string& shpPath) const
+{
+  auto it = myShapefileCache.find(shpPath);
+  if (it != myShapefileCache.end() && it->second.valid) {
+    return it->second.shapeType;
+  }
+  return RgMapShapeType::Unknown;
+}
+
+const ShapefileBounds* wg_Renderer::getShapefileBounds(const std::string& shpPath) const
+{
+  auto it = myShapefileCache.find(shpPath);
+  if (it != myShapefileCache.end() && it->second.valid && it->second.bounds.valid) {
+    return &it->second.bounds;
+  }
+  return nullptr;
+}
+
+bool wg_Renderer::isShapefileLoading(const std::string& shpPath) const
+{
+  return myPendingShapefileReqs.find(shpPath) != myPendingShapefileReqs.end();
+}
+
 void wg_Renderer::onShapefileLoaded(RequestId reqId, const std::string& mapId,
                                     bool ok, RgPolylineSet&& polylines)
 {
@@ -1715,7 +1938,15 @@ void wg_Renderer::onShapefileLoaded(RequestId reqId, const std::string& mapId,
     lineVerts.push_back({static_cast<float>(pb.x), static_cast<float>(pb.y), static_cast<float>(pb.z)});
   }
 
-  if (lineVerts.empty()) {
+  std::vector<VertexPos> pointVerts;
+  pointVerts.reserve(polylines.points.size());
+  constexpr double kPointLiftKm = 0.40;
+  for (const auto& pt : polylines.points) {
+    Vec3d p = latLonHeightToECEF(pt.lat, pt.lon, kPointLiftKm);
+    pointVerts.push_back({static_cast<float>(p.x), static_cast<float>(p.y), static_cast<float>(p.z)});
+  }
+
+  if (lineVerts.empty() && pointVerts.empty()) {
     myFailedShapefileUntilSec[mapId] = myElapsedSec + kFailedAssetRetrySec;
     return;
   }
@@ -1724,16 +1955,98 @@ void wg_Renderer::onShapefileLoaded(RequestId reqId, const std::string& mapId,
   ShapefileGPU& sg = myShapefileCache[mapId];
   destroyShapefile(sg);
   sg.path = mapId;
+  sg.shapeType = polylines.shapeType;
+  sg.dbfFields = std::move(polylines.dbfFields);
 
-  sg_buffer_desc vbd = {};
-  vbd.usage.vertex_buffer = true;
-  vbd.data = sg_range{lineVerts.data(), lineVerts.size() * sizeof(VertexPos)};
-  vbd.label = "wg_shp_vb";
-  sg.vbuf = sg_make_buffer(&vbd);
-  if (sg.vbuf.id != SG_INVALID_ID) {
-    sg.vertCount = static_cast<int>(lineVerts.size());
-    sg.valid = true;
-  } else {
+  // Compute geographic bounding box (shortest-arc across antimeridian when needed)
+  {
+    ShapefileBounds& bnd = sg.bounds;
+    bnd = ShapefileBounds{};
+    bnd.shapeType = sg.shapeType;
+    bnd.totalSegments = polylines.segments.size();
+    bnd.totalPoints = polylines.points.size();
+
+    bool haveBounds = false;
+    double minLat = 90.0, maxLat = -90.0;
+    double minLon180 = 180.0, maxLon180 = -180.0;
+    double minLon360 = 360.0, maxLon360 = 0.0;
+    auto expandBounds = [&](float lat, float lon) {
+      if (!std::isfinite(lat) || !std::isfinite(lon)) return;
+      if (lat < -90.0f || lat > 90.0f || lon < -180.0f || lon > 180.0f) return;
+      const double dlat = static_cast<double>(lat);
+      double dlon = static_cast<double>(lon);
+      const double dlon360 = (dlon < 0.0) ? (dlon + 360.0) : dlon;
+      if (!haveBounds) {
+        minLat = maxLat = dlat;
+        minLon180 = maxLon180 = dlon;
+        minLon360 = maxLon360 = dlon360;
+        haveBounds = true;
+      } else {
+        minLat = std::min(minLat, dlat);
+        maxLat = std::max(maxLat, dlat);
+        minLon180 = std::min(minLon180, dlon);
+        maxLon180 = std::max(maxLon180, dlon);
+        minLon360 = std::min(minLon360, dlon360);
+        maxLon360 = std::max(maxLon360, dlon360);
+      }
+    };
+
+    for (const auto& seg : polylines.segments) {
+      expandBounds(seg.latA, seg.lonA);
+      expandBounds(seg.latB, seg.lonB);
+    }
+    for (const auto& pt : polylines.points) {
+      expandBounds(pt.lat, pt.lon);
+    }
+
+    if (haveBounds && (!lineVerts.empty() || !pointVerts.empty())) {
+      const double span180 = maxLon180 - minLon180;
+      const double span360 = maxLon360 - minLon360;
+      bnd.minLat = static_cast<float>(minLat);
+      bnd.maxLat = static_cast<float>(maxLat);
+      bnd.centerLat = static_cast<float>(0.5 * (minLat + maxLat));
+      if (span360 < span180) {
+        double cLon = 0.5 * (minLon360 + maxLon360);
+        if (cLon > 180.0) cLon -= 360.0;
+        bnd.minLon = static_cast<float>(minLon360);
+        bnd.maxLon = static_cast<float>(maxLon360);
+        bnd.centerLon = static_cast<float>(cLon);
+        bnd.spanLonDeg = static_cast<float>(span360);
+      } else {
+        bnd.minLon = static_cast<float>(minLon180);
+        bnd.maxLon = static_cast<float>(maxLon180);
+        bnd.centerLon = static_cast<float>(0.5 * (minLon180 + maxLon180));
+        bnd.spanLonDeg = static_cast<float>(span180);
+      }
+      bnd.valid = true;
+    }
+  }
+
+  if (!lineVerts.empty()) {
+    sg_buffer_desc vbd = {};
+    vbd.usage.vertex_buffer = true;
+    vbd.data = sg_range{lineVerts.data(), lineVerts.size() * sizeof(VertexPos)};
+    vbd.label = "wg_shp_vb";
+    sg.vbuf = sg_make_buffer(&vbd);
+    if (sg.vbuf.id != SG_INVALID_ID) {
+      sg.vertCount = static_cast<int>(lineVerts.size());
+    }
+  }
+
+  if (!pointVerts.empty()) {
+    sg_buffer_desc pbd = {};
+    pbd.usage.vertex_buffer = true;
+    pbd.data = sg_range{pointVerts.data(), pointVerts.size() * sizeof(VertexPos)};
+    pbd.label = "wg_shp_pts_vb";
+    sg.pointVbuf = sg_make_buffer(&pbd);
+    if (sg.pointVbuf.id != SG_INVALID_ID) {
+      sg.pointCount = static_cast<int>(pointVerts.size());
+    }
+  }
+
+  sg.valid = (sg.vbuf.id != SG_INVALID_ID && sg.vertCount > 0) ||
+             (sg.pointVbuf.id != SG_INVALID_ID && sg.pointCount > 0);
+  if (!sg.valid) {
     destroyShapefile(sg);
     myShapefileCache.erase(mapId);
     myFailedShapefileUntilSec[mapId] = myElapsedSec + kFailedAssetRetrySec;
@@ -1958,15 +2271,55 @@ void wg_Renderer::renderPane(PaneFBO& fbo, const RenderPaneParams& params)
   for (size_t mi = 0; mi < params.maps.size(); ++mi) {
     const auto& m = params.maps[mi];
     const ShapefileGPU* shp = shpGpus[mi];
-    if (!shp || !shp->valid || shp->vbuf.id == SG_INVALID_ID || shp->vertCount <= 0) continue;
-    sg_apply_pipeline(myLinePip);
-    sg_bindings bind = {};
-    bind.vertex_buffers[0] = shp->vbuf;
-    sg_apply_bindings(&bind);
-    sg_apply_uniforms(0, sg_range{&vsParams, sizeof(vsParams)});
-    FsTintParams col = {{m.r, m.g, m.b, std::clamp(m.opacity, 0.0f, 1.0f)}};
-    sg_apply_uniforms(1, sg_range{&col, sizeof(col)});
-    sg_draw(0, shp->vertCount, 1);
+    if (!shp || !shp->valid) continue;
+
+    const FsTintParams col = {{m.r, m.g, m.b, std::clamp(m.opacity, 0.0f, 1.0f)}};
+    const int lw = std::clamp(m.lineWidth, 1, 5);
+
+    if (shp->vbuf.id != SG_INVALID_ID && shp->vertCount >= 2) {
+      if (lw <= 1) {
+        sg_apply_pipeline(myLinePip);
+        sg_bindings bind = {};
+        bind.vertex_buffers[0] = shp->vbuf;
+        sg_apply_bindings(&bind);
+        sg_apply_uniforms(0, sg_range{&vsParams, sizeof(vsParams)});
+        sg_apply_uniforms(1, sg_range{&col, sizeof(col)});
+        sg_draw(0, shp->vertCount, 1);
+      } else if (myLineQuadVbuf.id != SG_INVALID_ID) {
+        sg_apply_pipeline(myInstThickLinePip);
+        sg_bindings bind = {};
+        bind.vertex_buffers[0] = myLineQuadVbuf;
+        bind.vertex_buffers[1] = shp->vbuf;
+        sg_apply_bindings(&bind);
+        VsThickLineParams tlParams = {};
+        for (int k = 0; k < 16; ++k) tlParams.u_mvp[k] = vsParams.u_mvp[k];
+        tlParams.u_line_params[0] = static_cast<float>(std::max(1, params.width));
+        tlParams.u_line_params[1] = static_cast<float>(std::max(1, params.height));
+        tlParams.u_line_params[2] = static_cast<float>(lw);
+        tlParams.u_line_params[3] = 0.0f;
+        sg_apply_uniforms(0, sg_range{&tlParams, sizeof(tlParams)});
+        sg_apply_uniforms(1, sg_range{&col, sizeof(col)});
+        sg_draw(0, 6, shp->vertCount / 2);
+      }
+    }
+
+    if (shp->pointVbuf.id != SG_INVALID_ID && shp->pointCount > 0 &&
+        myPointQuadVbuf.id != SG_INVALID_ID) {
+      sg_apply_pipeline(myMapPointPip);
+      sg_bindings bind = {};
+      bind.vertex_buffers[0] = myPointQuadVbuf;
+      bind.vertex_buffers[1] = shp->pointVbuf;
+      sg_apply_bindings(&bind);
+      VsThickLineParams ptParams = {};
+      for (int k = 0; k < 16; ++k) ptParams.u_mvp[k] = vsParams.u_mvp[k];
+      ptParams.u_line_params[0] = static_cast<float>(std::max(1, params.width));
+      ptParams.u_line_params[1] = static_cast<float>(std::max(1, params.height));
+      ptParams.u_line_params[2] = 2.5f + 1.25f * static_cast<float>(lw);
+      ptParams.u_line_params[3] = 0.0f;
+      sg_apply_uniforms(0, sg_range{&ptParams, sizeof(ptParams)});
+      sg_apply_uniforms(1, sg_range{&col, sizeof(col)});
+      sg_draw(0, 6, shp->pointCount);
+    }
   }
 
   for (size_t pi = 0; pi < params.products.size(); ++pi) {

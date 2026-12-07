@@ -379,7 +379,7 @@ void RguiServer::buildAllowListedMaps()
       entry.location = pubId;
       entry.resolvedPath = pubId;
       myPublicMaps.push_back(std::move(entry));
-    } else if (entry.type == "shp") {
+    } else if (entry.type == "shp" || entry.type == "point") {
       if (entry.resolvedPath.empty()) continue;
       std::string pubId = sanitizePublicMapId(entry, ".shp");
       pubId = ensureUniqueId(pubId, myAllowedShapefilePaths, ".shp");
@@ -797,6 +797,44 @@ void RguiServer::handleApiMap(rapio::WebMessage& w)
   w.setMessage(body, "application/octet-stream");
 }
 
+void RguiServer::handleApiMapLabels(rapio::WebMessage& w)
+{
+  const std::string id = getParam(w.getMap(), "id");
+  const std::string field = getParam(w.getMap(), "field");
+  if (id.empty() || field.empty()) {
+    sendJsonError(w, 400, "Missing 'id' or 'field' parameter");
+    return;
+  }
+
+  auto it = myAllowedShapefilePaths.find(id);
+  if (it == myAllowedShapefilePaths.end()) {
+    sendJsonError(w, 404, "Shapefile id not in allow-list");
+    return;
+  }
+
+  const std::string cacheKey = id + "\n" + field;
+  auto cit = myMapLabelsBinCache.find(cacheKey);
+  if (cit != myMapLabelsBinCache.end()) {
+    w.setMessage(cit->second, "application/octet-stream");
+    return;
+  }
+
+  RgMapLabelSet labelSet;
+  if (!RgRapioService::loadShapefileLabels(it->second, field, labelSet)) {
+    sendJsonError(w, 404, "Failed to load shapefile labels");
+    return;
+  }
+
+  std::vector<uint8_t> gz;
+  if (!rgEncodeMapLabelsBinary(labelSet, gz)) {
+    sendJsonError(w, 500, "Failed to encode shapefile labels payload");
+    return;
+  }
+  std::string body(reinterpret_cast<const char*>(gz.data()), gz.size());
+  myMapLabelsBinCache[cacheKey] = body;
+  w.setMessage(body, "application/octet-stream");
+}
+
 void RguiServer::handleStaticFile(rapio::WebMessage& w)
 {
   std::string reqPath = w.getPath();
@@ -860,6 +898,8 @@ void RguiServer::processWebMessage(std::shared_ptr<rapio::WebMessage> wsp)
     handleApiEarth(w);
   } else if (path == "/api/map") {
     handleApiMap(w);
+  } else if (path == "/api/map_labels") {
+    handleApiMapLabels(w);
   } else if (path.rfind("/api/", 0) == 0) {
     sendJsonError(w, 404, "Unknown API endpoint");
   } else {

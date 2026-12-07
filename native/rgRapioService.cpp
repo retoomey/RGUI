@@ -17,10 +17,13 @@
 #include <rUnit.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <sstream>
+#include <unordered_set>
 
 namespace w2sdl
 {
@@ -81,6 +84,114 @@ std::string resolveShapefilePath(const std::string& shpPath)
   }
   return {};
 }
+
+uint16_t readLE16(const uint8_t* p)
+{
+  return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);
+}
+
+std::string trimAscii(std::string_view sv)
+{
+  size_t b = 0;
+  while (b < sv.size() && std::isspace(static_cast<unsigned char>(sv[b]))) ++b;
+  size_t e = sv.size();
+  while (e > b && std::isspace(static_cast<unsigned char>(sv[e - 1]))) --e;
+  return std::string(sv.substr(b, e - b));
+}
+
+bool equalsIgnoreCase(std::string_view a, std::string_view b)
+{
+  if (a.size() != b.size()) return false;
+  for (size_t i = 0; i < a.size(); ++i) {
+    if (std::tolower(static_cast<unsigned char>(a[i])) !=
+        std::tolower(static_cast<unsigned char>(b[i]))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+std::string deriveDbfPath(const std::string& shpPath)
+{
+  if (shpPath.size() < 4) return {};
+  auto tryCandidate = [](const std::string& cand) -> std::string {
+    std::ifstream probe(cand, std::ios::binary);
+    return probe.good() ? cand : std::string{};
+  };
+  const std::string tail = shpPath.substr(shpPath.size() - 4);
+  if (equalsIgnoreCase(tail, ".shp")) {
+    const std::string stem = shpPath.substr(0, shpPath.size() - 4);
+    if (auto p = tryCandidate(stem + ".dbf"); !p.empty()) return p;
+    if (auto p = tryCandidate(stem + ".DBF"); !p.empty()) return p;
+  }
+  return {};
+}
+
+struct DbfFieldInfo
+{
+  std::string name;
+  char type = 'C';
+  uint8_t length = 0;
+  size_t offset = 0;
+};
+
+bool parseDbfHeader(const uint8_t* data, size_t size,
+                    uint32_t& outNumRecords,
+                    uint16_t& outHeaderLen,
+                    uint16_t& outRecordLen,
+                    std::vector<DbfFieldInfo>& outFields)
+{
+  outFields.clear();
+  if (!data || size < 32) return false;
+
+  outNumRecords = static_cast<uint32_t>(readLE32(data + 4));
+  outHeaderLen = readLE16(data + 8);
+  outRecordLen = readLE16(data + 10);
+  if (outHeaderLen < 33 || outRecordLen == 0) return false;
+
+  size_t dataOffset = 1; // skip 1-byte deleted flag
+  const size_t limit = std::min<size_t>(outHeaderLen, size);
+  for (size_t off = 32; off + 32 <= limit; off += 32) {
+    if (data[off] == 0x0D) break;
+    size_t nameLen = 0;
+    while (nameLen < 11 && data[off + nameLen] != 0) ++nameLen;
+    DbfFieldInfo fi;
+    fi.name = trimAscii(std::string_view(reinterpret_cast<const char*>(data + off), nameLen));
+    fi.type = static_cast<char>(data[off + 11]);
+    fi.length = data[off + 16];
+    fi.offset = dataOffset;
+    dataOffset += fi.length;
+    if (!fi.name.empty() && fi.length > 0) {
+      outFields.push_back(std::move(fi));
+    }
+  }
+  return !outFields.empty();
+}
+
+std::string readDbfCell(const uint8_t* rowPtr, size_t rowLen, const DbfFieldInfo& f)
+{
+  if (f.offset >= rowLen) return {};
+  const size_t avail = std::min<size_t>(f.length, rowLen - f.offset);
+  return trimAscii(std::string_view(reinterpret_cast<const char*>(rowPtr + f.offset), avail));
+}
+
+bool parseDoubleStrict(const std::string& s, double& outVal)
+{
+  if (s.empty()) return false;
+  char* endPtr = nullptr;
+  const double v = std::strtod(s.c_str(), &endPtr);
+  if (endPtr == s.c_str() || *endPtr != '\0' || !std::isfinite(v)) return false;
+  outVal = v;
+  return true;
+}
+
+struct ShpLabelAnchor
+{
+  bool valid = false;
+  float lat = 0.0f;
+  float lon = 0.0f;
+  double priority = 0.0;
+};
 
 } // namespace
 
@@ -876,6 +987,15 @@ bool RgRapioService::loadShapefile(const std::string& mapId, RgPolylineSet& outP
     return false;
   }
 
+  const int32_t fileShapeType = readLE32(buf.data() + 32);
+  if (fileShapeType == 1 || fileShapeType == 11 || fileShapeType == 21) {
+    outPolylines.shapeType = RgMapShapeType::Point;
+  } else if (fileShapeType == 3 || fileShapeType == 13 || fileShapeType == 23) {
+    outPolylines.shapeType = RgMapShapeType::PolyLine;
+  } else if (fileShapeType == 5 || fileShapeType == 15 || fileShapeType == 25) {
+    outPolylines.shapeType = RgMapShapeType::Polygon;
+  }
+
   size_t pos = 100;
   while (pos + 8 <= buf.size()) {
     const int32_t contentWords = readBE32(buf.data() + pos + 4);
@@ -888,6 +1008,18 @@ bool RgRapioService::loadShapefile(const std::string& mapId, RgPolylineSet& outP
     pos += contentBytes;
 
     const int32_t shapeType = readLE32(buf.data() + recStart);
+    if (shapeType == 1 || shapeType == 11 || shapeType == 21) {
+      if (contentBytes >= 20) {
+        const double x = readLE64(buf.data() + recStart + 4);
+        const double y = readLE64(buf.data() + recStart + 12);
+        if (std::isfinite(x) && std::isfinite(y) &&
+            y >= -90.0 && y <= 90.0 && x >= -180.0 && x <= 180.0) {
+          outPolylines.points.push_back({ static_cast<float>(y), static_cast<float>(x) });
+        }
+      }
+      continue;
+    }
+
     if (shapeType != 3 && shapeType != 5 &&
         shapeType != 13 && shapeType != 15 &&
         shapeType != 23 && shapeType != 25) {
@@ -925,7 +1057,295 @@ bool RgRapioService::loadShapefile(const std::string& mapId, RgPolylineSet& outP
     }
   }
 
+  if (outPolylines.shapeType == RgMapShapeType::Unknown) {
+    if (!outPolylines.points.empty() && outPolylines.segments.empty()) {
+      outPolylines.shapeType = RgMapShapeType::Point;
+    } else if (!outPolylines.segments.empty()) {
+      outPolylines.shapeType = RgMapShapeType::PolyLine;
+    }
+  }
+
+  // Inspect sibling .dbf header (if present) for attribute column names
+  if (const std::string dbfPath = deriveDbfPath(resolved); !dbfPath.empty()) {
+    std::ifstream dbfs(dbfPath, std::ios::binary | std::ios::ate);
+    if (dbfs.is_open()) {
+      const std::streamoff dbfSize = dbfs.tellg();
+      if (dbfSize >= 32) {
+        const size_t readCap = static_cast<size_t>(std::min<std::streamoff>(dbfSize, 65536));
+        std::vector<uint8_t> dbfHdr(readCap);
+        dbfs.seekg(0, std::ios::beg);
+        if (dbfs.read(reinterpret_cast<char*>(dbfHdr.data()), static_cast<std::streamsize>(readCap))) {
+          uint32_t nRec = 0;
+          uint16_t hdrLen = 0, recLen = 0;
+          std::vector<DbfFieldInfo> fields;
+          if (parseDbfHeader(dbfHdr.data(), dbfHdr.size(), nRec, hdrLen, recLen, fields)) {
+            std::unordered_set<std::string> seen;
+            for (const auto& f : fields) {
+              if (seen.insert(f.name).second) {
+                outPolylines.dbfFields.push_back(f.name);
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
   return !outPolylines.empty();
+}
+
+bool RgRapioService::loadShapefileLabels(const std::string& mapId, const std::string& fieldName,
+                                         RgMapLabelSet& outLabels)
+{
+  outLabels = RgMapLabelSet{};
+  if (fieldName.empty()) return false;
+
+  const std::string resolved = resolveShapefilePath(mapId);
+  if (resolved.empty()) return false;
+  const std::string dbfPath = deriveDbfPath(resolved);
+  if (dbfPath.empty()) return false;
+
+  std::vector<uint8_t> dbfBuf;
+  {
+    std::ifstream dbfs(dbfPath, std::ios::binary | std::ios::ate);
+    if (!dbfs.is_open()) return false;
+    const std::streamoff fsize = dbfs.tellg();
+    if (fsize < 33) return false;
+    dbfBuf.resize(static_cast<size_t>(fsize));
+    dbfs.seekg(0, std::ios::beg);
+    if (!dbfs.read(reinterpret_cast<char*>(dbfBuf.data()), fsize)) return false;
+  }
+
+  uint32_t numDbfRecs = 0;
+  uint16_t headerLen = 0, recordLen = 0;
+  std::vector<DbfFieldInfo> fields;
+  if (!parseDbfHeader(dbfBuf.data(), dbfBuf.size(), numDbfRecs, headerLen, recordLen, fields)) {
+    return false;
+  }
+
+  int targetIdx = -1;
+  for (size_t i = 0; i < fields.size(); ++i) {
+    if (fields[i].name == fieldName) {
+      targetIdx = static_cast<int>(i);
+      break;
+    }
+  }
+  if (targetIdx < 0) {
+    for (size_t i = 0; i < fields.size(); ++i) {
+      if (equalsIgnoreCase(fields[i].name, fieldName)) {
+        targetIdx = static_cast<int>(i);
+        break;
+      }
+    }
+  }
+  if (targetIdx < 0) return false;
+
+  int latIdx = -1, lonIdx = -1, popIdx = -1;
+  static const char* kPopCandidates[] = { "POP_98", "POP1990", "POP_90", "POPULATION", "POP" };
+  int bestPopRank = 999;
+  for (size_t i = 0; i < fields.size(); ++i) {
+    if (latIdx < 0 && equalsIgnoreCase(fields[i].name, "LAT")) latIdx = static_cast<int>(i);
+    if (lonIdx < 0 && equalsIgnoreCase(fields[i].name, "LON")) lonIdx = static_cast<int>(i);
+    for (int rank = 0; rank < 5; ++rank) {
+      if (rank < bestPopRank && equalsIgnoreCase(fields[i].name, kPopCandidates[rank])) {
+        bestPopRank = rank;
+        popIdx = static_cast<int>(i);
+      }
+    }
+  }
+
+  // Parse .shp record anchors in order
+  std::vector<ShpLabelAnchor> shpAnchors;
+  {
+    std::ifstream ifs(resolved, std::ios::binary | std::ios::ate);
+    if (ifs.is_open()) {
+      const std::streamoff fsize = ifs.tellg();
+      if (fsize >= 100) {
+        std::vector<uint8_t> buf(static_cast<size_t>(fsize));
+        ifs.seekg(0, std::ios::beg);
+        if (ifs.read(reinterpret_cast<char*>(buf.data()), fsize) &&
+            readBE32(buf.data()) == 9994 && readLE32(buf.data() + 28) == 1000) {
+          shpAnchors.reserve(numDbfRecs);
+          size_t pos = 100;
+          while (pos + 8 <= buf.size()) {
+            const int32_t contentWords = readBE32(buf.data() + pos + 4);
+            pos += 8;
+            if (contentWords < 2) break;
+            const size_t contentBytes = static_cast<size_t>(contentWords) * 2;
+            if (pos + contentBytes > buf.size()) break;
+
+            const size_t recStart = pos;
+            pos += contentBytes;
+
+            ShpLabelAnchor anchor;
+            const int32_t shapeType = readLE32(buf.data() + recStart);
+            if (shapeType == 1 || shapeType == 11 || shapeType == 21) {
+              if (contentBytes >= 20) {
+                const double x = readLE64(buf.data() + recStart + 4);
+                const double y = readLE64(buf.data() + recStart + 12);
+                if (std::isfinite(x) && std::isfinite(y) &&
+                    y >= -90.0 && y <= 90.0 && x >= -180.0 && x <= 180.0) {
+                  anchor.valid = true;
+                  anchor.lat = static_cast<float>(y);
+                  anchor.lon = static_cast<float>(x);
+                }
+              }
+            } else if ((shapeType == 3 || shapeType == 5 ||
+                        shapeType == 13 || shapeType == 15 ||
+                        shapeType == 23 || shapeType == 25) &&
+                       contentBytes >= 44) {
+              const bool isPoly = (shapeType == 5 || shapeType == 15 || shapeType == 25);
+              const double recXMin = readLE64(buf.data() + recStart + 4);
+              const double recYMin = readLE64(buf.data() + recStart + 12);
+              const double recXMax = readLE64(buf.data() + recStart + 20);
+              const double recYMax = readLE64(buf.data() + recStart + 28);
+              const int32_t numParts = readLE32(buf.data() + recStart + 36);
+              const int32_t numPoints = readLE32(buf.data() + recStart + 40);
+              const size_t partsBytes = (numParts > 0) ? static_cast<size_t>(numParts) * 4 : 0;
+              const size_t ptsOffset = recStart + 44 + partsBytes;
+              const size_t ptsBytes = (numPoints > 0) ? static_cast<size_t>(numPoints) * 16 : 0;
+
+              if (numParts > 0 && numPoints > 0 && 44 + partsBytes + ptsBytes <= contentBytes) {
+                if (isPoly) {
+                  double bestArea = -1.0;
+                  double bestCx = 0.0, bestCy = 0.0;
+                  for (int32_t partIdx = 0; partIdx < numParts; ++partIdx) {
+                    const int32_t startPt = readLE32(buf.data() + recStart + 44 + static_cast<size_t>(partIdx) * 4);
+                    const int32_t endPt = (partIdx + 1 < numParts)
+                                            ? readLE32(buf.data() + recStart + 44 + static_cast<size_t>(partIdx + 1) * 4)
+                                            : numPoints;
+                    if (startPt < 0 || endPt > numPoints || startPt >= endPt) continue;
+                    double xmin = 1e9, ymin = 1e9, xmax = -1e9, ymax = -1e9;
+                    for (int32_t pt = startPt; pt < endPt; ++pt) {
+                      const uint8_t* p = buf.data() + ptsOffset + static_cast<size_t>(pt) * 16;
+                      const double px = readLE64(p);
+                      const double py = readLE64(p + 8);
+                      xmin = std::min(xmin, px);
+                      xmax = std::max(xmax, px);
+                      ymin = std::min(ymin, py);
+                      ymax = std::max(ymax, py);
+                    }
+                    const double area = std::max(0.0, xmax - xmin) * std::max(0.0, ymax - ymin);
+                    if (area >= bestArea) {
+                      bestArea = area;
+                      bestCx = 0.5 * (xmin + xmax);
+                      bestCy = 0.5 * (ymin + ymax);
+                    }
+                  }
+                  if (bestArea >= 0.0 && std::isfinite(bestCx) && std::isfinite(bestCy)) {
+                    anchor.valid = true;
+                    anchor.lat = static_cast<float>(bestCy);
+                    anchor.lon = static_cast<float>(bestCx);
+                    anchor.priority = bestArea;
+                  }
+                } else {
+                  double bestLen = -1.0;
+                  double bestMidX = 0.0, bestMidY = 0.0;
+                  for (int32_t partIdx = 0; partIdx < numParts; ++partIdx) {
+                    const int32_t startPt = readLE32(buf.data() + recStart + 44 + static_cast<size_t>(partIdx) * 4);
+                    const int32_t endPt = (partIdx + 1 < numParts)
+                                            ? readLE32(buf.data() + recStart + 44 + static_cast<size_t>(partIdx + 1) * 4)
+                                            : numPoints;
+                    if (startPt < 0 || endPt > numPoints || startPt >= endPt) continue;
+                    double partLen = 0.0;
+                    for (int32_t pt = startPt + 1; pt < endPt; ++pt) {
+                      const uint8_t* p0 = buf.data() + ptsOffset + static_cast<size_t>(pt - 1) * 16;
+                      const uint8_t* p1 = buf.data() + ptsOffset + static_cast<size_t>(pt) * 16;
+                      partLen += std::hypot(readLE64(p1) - readLE64(p0),
+                                            readLE64(p1 + 8) - readLE64(p0 + 8));
+                    }
+                    if (partLen >= bestLen) {
+                      bestLen = partLen;
+                      const int32_t midPt = startPt + (endPt - startPt) / 2;
+                      const uint8_t* pm = buf.data() + ptsOffset + static_cast<size_t>(midPt) * 16;
+                      bestMidX = readLE64(pm);
+                      bestMidY = readLE64(pm + 8);
+                    }
+                  }
+                  if (bestLen >= 0.0 && std::isfinite(bestMidX) && std::isfinite(bestMidY)) {
+                    anchor.valid = true;
+                    anchor.lat = static_cast<float>(bestMidY);
+                    anchor.lon = static_cast<float>(bestMidX);
+                    anchor.priority = std::hypot(recXMax - recXMin, recYMax - recYMin);
+                  }
+                }
+              } else if (std::isfinite(recXMin) && std::isfinite(recXMax) &&
+                         std::isfinite(recYMin) && std::isfinite(recYMax)) {
+                anchor.valid = true;
+                anchor.lat = static_cast<float>(0.5 * (recYMin + recYMax));
+                anchor.lon = static_cast<float>(0.5 * (recXMin + recXMax));
+                anchor.priority = isPoly
+                  ? std::max(0.0, recXMax - recXMin) * std::max(0.0, recYMax - recYMin)
+                  : std::hypot(recXMax - recXMin, recYMax - recYMin);
+              }
+            }
+            shpAnchors.push_back(anchor);
+          }
+        }
+      }
+    }
+  }
+
+  struct RankedLabel
+  {
+    RgMapLabel lbl;
+    double priority = 0.0;
+  };
+  std::vector<RankedLabel> ranked;
+  ranked.reserve(numDbfRecs);
+
+  for (uint32_t row = 0; row < numDbfRecs; ++row) {
+    const size_t rowOff = static_cast<size_t>(headerLen) + static_cast<size_t>(row) * static_cast<size_t>(recordLen);
+    if (rowOff + recordLen > dbfBuf.size()) break;
+    const uint8_t* rowPtr = dbfBuf.data() + rowOff;
+    if (rowPtr[0] == '*') continue; // deleted dBASE record
+
+    const std::string text = readDbfCell(rowPtr, recordLen, fields[static_cast<size_t>(targetIdx)]);
+    if (text.empty()) continue;
+
+    bool haveCoord = false;
+    float lat = 0.0f, lon = 0.0f;
+    if (latIdx >= 0 && lonIdx >= 0) {
+      double dLat = 0.0, dLon = 0.0;
+      if (parseDoubleStrict(readDbfCell(rowPtr, recordLen, fields[static_cast<size_t>(latIdx)]), dLat) &&
+          parseDoubleStrict(readDbfCell(rowPtr, recordLen, fields[static_cast<size_t>(lonIdx)]), dLon) &&
+          dLat >= -90.0 && dLat <= 90.0 && dLon >= -180.0 && dLon <= 180.0 &&
+          !(dLat == 0.0 && dLon == 0.0)) {
+        lat = static_cast<float>(dLat);
+        lon = static_cast<float>(dLon);
+        haveCoord = true;
+      }
+    }
+    if (!haveCoord && row < shpAnchors.size() && shpAnchors[row].valid) {
+      lat = shpAnchors[row].lat;
+      lon = shpAnchors[row].lon;
+      haveCoord = true;
+    }
+    if (!haveCoord) continue;
+
+    double priority = (row < shpAnchors.size()) ? shpAnchors[row].priority : 0.0;
+    if (popIdx >= 0) {
+      double popVal = 0.0;
+      if (parseDoubleStrict(readDbfCell(rowPtr, recordLen, fields[static_cast<size_t>(popIdx)]), popVal) &&
+          popVal > 0.0) {
+        priority = popVal;
+      }
+    }
+
+    ranked.push_back({ RgMapLabel{ lat, lon, text }, priority });
+  }
+
+  std::stable_sort(ranked.begin(), ranked.end(),
+                   [](const RankedLabel& a, const RankedLabel& b) {
+                     return a.priority > b.priority;
+                   });
+
+  outLabels.fieldName = fields[static_cast<size_t>(targetIdx)].name;
+  outLabels.labels.reserve(ranked.size());
+  for (auto& rl : ranked) {
+    outLabels.labels.push_back(std::move(rl.lbl));
+  }
+  return !outLabels.empty();
 }
 
 } // namespace w2sdl
