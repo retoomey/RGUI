@@ -1,0 +1,876 @@
+#include "rgApp.h"
+
+#include <algorithm>
+#include <cmath>
+
+namespace w2sdl
+{
+
+void wg_App::addProductToPane(DisplayPane& pane, const std::string& sourceName,
+                              const std::string& productName, const std::string& preferredSubtype)
+{
+  const std::string cat = preferredSubtype.empty() ? "default" : preferredSubtype;
+  showProductInPane(pane, sourceName, productName, cat, "default");
+}
+
+void wg_App::showProductInPane(DisplayPane& pane, const std::string& sourceName,
+                               const std::string& productName, const std::string& category,
+                               const std::string& timeStr)
+{
+  RecordEntry rec;
+  bool found = false;
+  if (timeStr.empty() || timeStr == "default") {
+    if (pane.hasSimTime) {
+      found = myData.findMostCurrentRecordAt(sourceName, productName, category, pane.simTime, rec);
+    }
+    if (!found) {
+      found = myData.findRecordByTimeStr(sourceName, productName, category, "default", rec);
+    }
+  } else {
+    found = myData.findRecordByTimeStr(sourceName, productName, category, timeStr, rec);
+  }
+  if (!found) {
+    return;
+  }
+
+  for (size_t i = 0; i < pane.products.size(); ++i) {
+    if (pane.products[i].sourceName == sourceName && pane.products[i].productName == productName) {
+      selectProductInPane(pane, static_cast<int>(i));
+      gotoRecord(pane, static_cast<int>(i), rec, NavKind::Time);
+      return;
+    }
+  }
+
+  ProductLayer pl;
+  pl.sourceName = sourceName;
+  pl.productName = productName;
+  pl.visible = true;
+  pl.opacity = std::clamp(myDisplayPrefs.defaultProductOpacity, 0.1f, 1.0f);
+  pl.wantsGeoX = myData.productWantsGeoX(productName);
+  pane.products.push_back(std::move(pl));
+  const int newIdx = static_cast<int>(pane.products.size()) - 1;
+  selectProductInPane(pane, newIdx);
+  gotoRecord(pane, newIdx, rec, NavKind::Time);
+}
+
+void wg_App::removeSourceProductsFromPanes(const std::string& sourceName)
+{
+  myVolumeCache.clearForSource(myBackend, sourceName);
+  for (auto& pane : myPanes) {
+    std::string prevSelKey;
+    if (pane.selectedProductIdx >= 0 && pane.selectedProductIdx < static_cast<int>(pane.products.size())) {
+      const auto& sp = pane.products[pane.selectedProductIdx];
+      prevSelKey = sp.sourceName + "|" + sp.productName;
+    }
+
+    if (pane.slice.pinProduct && pane.slice.pinnedSourceName == sourceName) {
+      unpinPaneToolsProduct(pane);
+    }
+    if (pane.slice.boundSourceName == sourceName) {
+      pane.slice.volume.reset();
+      pane.slice.lastSampledVolumeKey.clear();
+    }
+
+    pane.products.erase(
+      std::remove_if(pane.products.begin(), pane.products.end(),
+                     [&](const ProductLayer& pl) { return pl.sourceName == sourceName; }),
+      pane.products.end());
+
+    if (pane.products.empty()) {
+      selectProductInPane(pane, -1);
+    } else {
+      int newIdx = 0;
+      for (size_t i = 0; i < pane.products.size(); ++i) {
+        if ((pane.products[i].sourceName + "|" + pane.products[i].productName) == prevSelKey) {
+          newIdx = static_cast<int>(i);
+          break;
+        }
+      }
+      selectProductInPane(pane, newIdx);
+    }
+  }
+}
+
+void wg_App::releaseSourceRecordsInPanes(const std::string& sourceName)
+{
+  myVolumeCache.clearForSource(myBackend, sourceName);
+  for (auto& pane : myPanes) {
+    for (auto& pl : pane.products) {
+      if (pl.sourceName == sourceName) {
+        pl.currentRecord = RecordEntry{};
+        pl.hasRecord = false;
+      }
+    }
+    if (pane.slice.boundSourceName == sourceName) {
+      pane.slice.volume.reset();
+      pane.slice.lastSampledVolumeKey.clear();
+    }
+  }
+}
+
+void wg_App::rebindSourceProductsInPanes(const std::string& sourceName)
+{
+  const DataSource* src = myData.findSource(sourceName);
+  if (!src || !src->connected) {
+    removeSourceProductsFromPanes(sourceName);
+    return;
+  }
+
+  for (auto& pane : myPanes) {
+    const RgTime sim = effectivePaneSimTime(pane);
+    for (auto& pl : pane.products) {
+      if (pl.sourceName != sourceName) continue;
+      RecordEntry rec;
+      const std::string catKey = pl.subtype.empty() ? "default" : pl.subtype;
+      if ((sim.getSecondsSinceEpoch() > 0 &&
+           myData.findMostCurrentRecordAt(pl.sourceName, pl.productName, catKey, sim, rec)) ||
+          myData.findInitialRecord(pl.sourceName, pl.productName, pl.subtype, rec)) {
+        setLayerRecord(pl, rec);
+      } else {
+        pl.currentRecord = RecordEntry{};
+        pl.hasRecord = false;
+      }
+    }
+  }
+}
+
+void wg_App::validateSourceTabSelections(const std::string& sourceName)
+{
+  auto& st = mySourceTabStates[sourceName];
+  const DataSource* reSrc = myData.findSource(sourceName);
+  if (!reSrc || !reSrc->connected ||
+      reSrc->products.find(st.selectedProduct) == reSrc->products.end()) {
+    st.selectedProduct.clear();
+    st.selectedCategory.clear();
+    st.selectedTimeStr.clear();
+    return;
+  }
+
+  if (!st.selectedCategory.empty()) {
+    auto cats = myData.getCategoriesForProduct(sourceName, st.selectedProduct);
+    bool catOk = false;
+    for (const auto& c : cats) {
+      if (c.category == st.selectedCategory) { catOk = true; break; }
+    }
+    if (!catOk) {
+      st.selectedCategory.clear();
+      st.selectedTimeStr.clear();
+      return;
+    }
+
+    if (!st.selectedTimeStr.empty()) {
+      const std::string subKey = (st.selectedCategory == "default") ? "" : st.selectedCategory;
+      auto times = myData.getTimesForSubtype(sourceName, st.selectedProduct, subKey);
+      bool timeOk = false;
+      for (const auto& t : times) {
+        if (t.timeStr == st.selectedTimeStr) { timeOk = true; break; }
+      }
+      if (!timeOk) {
+        st.selectedTimeStr.clear();
+      }
+    }
+  }
+}
+
+bool wg_App::reconnectSourceSafe(const std::string& sourceName)
+{
+  releaseSourceRecordsInPanes(sourceName);
+  myData.clearCacheForSource(sourceName);
+  const bool ok = myData.reconnectSource(sourceName);
+  rebindSourceProductsInPanes(sourceName);
+  validateSourceTabSelections(sourceName);
+  return ok;
+}
+
+bool wg_App::setSourceHistorySafe(const std::string& sourceName, int historyMinutes)
+{
+  releaseSourceRecordsInPanes(sourceName);
+  myData.clearCacheForSource(sourceName);
+  const bool ok = myData.setSourceHistory(sourceName, historyMinutes);
+  rebindSourceProductsInPanes(sourceName);
+  validateSourceTabSelections(sourceName);
+  return ok;
+}
+
+void wg_App::setLayerRecord(ProductLayer& layer, const RecordEntry& target)
+{
+  layer.currentRecord = target;
+  layer.currentTime = target.time;
+  layer.subtype = target.subtype;
+  layer.hasRecord = !target.product.empty();
+  layer.pendingCenterCamera = false;
+  if (layer.hasRecord) {
+    if (const LoadedProduct* lp = myData.requestProduct(layer.sourceName, layer.currentRecord)) {
+      layer.expiryInterval = lp->expiryInterval;
+    }
+  }
+}
+
+void wg_App::selectProductInPane(DisplayPane& pane, int idx)
+{
+  if (idx < 0 || idx >= static_cast<int>(pane.products.size())) {
+    pane.selectedProductIdx = -1;
+    for (auto& pl : pane.products) {
+      pl.anotherIsExclusive = false;
+      pl.sourceSelected = false;
+      pl.productSelected = false;
+    }
+    return;
+  }
+
+  pane.selectedProductIdx = idx;
+  auto& sel = pane.products[idx];
+  sel.selectSeq = ++pane.nextSelectSeq;
+  const bool selOnly = sel.only;
+  const std::string selSource = sel.sourceName;
+  const bool selGeoX = sel.wantsGeoX;
+
+  for (size_t i = 0; i < pane.products.size(); ++i) {
+    auto& pl = pane.products[i];
+    if (static_cast<int>(i) == idx) {
+      pl.anotherIsExclusive = false;
+      pl.sourceSelected = true;
+      pl.productSelected = true;
+      pl.amLatestGeoX = pl.wantsGeoX;
+    } else {
+      pl.anotherIsExclusive = selOnly;
+      pl.sourceSelected = (pl.sourceName == selSource);
+      pl.productSelected = false;
+      if (pl.sourceSelected && selGeoX) {
+        pl.amLatestGeoX = false;
+      }
+    }
+  }
+}
+
+void wg_App::setProductOnly(DisplayPane& pane, int idx, bool exclusive)
+{
+  if (idx < 0 || idx >= static_cast<int>(pane.products.size())) return;
+  pane.products[idx].only = exclusive;
+  selectProductInPane(pane, idx);
+}
+
+bool wg_App::shouldProductShow(const DisplayPane& pane, size_t idx) const
+{
+  if (idx >= pane.products.size()) return false;
+  const auto& pl = pane.products[idx];
+  if (!pl.hasRecord) return false;
+
+  // 1. User 'Hide' flag always hides this product (even when 'Only' is set)
+  if (!pl.visible) return false;
+
+  // 2. Another selected product is in 'Only' mode
+  if (pl.anotherIsExclusive) return false;
+
+  // 3. Same-source geographic space-time conflict (only latest selected geoX product per source)
+  if (!pl.productSelected && pl.wantsGeoX && !pl.amLatestGeoX) return false;
+
+  // 4. Simulation time window: too new (future) or expired past expiryInterval
+  const RgTime sim = effectivePaneSimTime(pane);
+  if (sim.getSecondsSinceEpoch() > 0 && pl.currentTime.getSecondsSinceEpoch() > 0) {
+    if (pl.currentTime > sim) return false;
+    const RgTimeDuration timeBehind = sim - pl.currentTime;
+    if (timeBehind > pl.expiryInterval) return false;
+  }
+
+  return true;
+}
+
+void wg_App::gotoRecord(DisplayPane& pane, int layerIdx, const RecordEntry& target, NavKind kind)
+{
+  if (layerIdx < 0 || layerIdx >= static_cast<int>(pane.products.size())) return;
+  if (target.product.empty()) return;
+
+  pane.simTime = target.time;
+  pane.hasSimTime = true;
+
+  setLayerRecord(pane.products[layerIdx], target);
+
+  const std::string reqSource = pane.products[layerIdx].sourceName;
+  const std::string reqSub = pane.products[layerIdx].subtype;
+  const bool isSubtypeNav = (kind != NavKind::Time);
+
+  for (size_t i = 0; i < pane.products.size(); ++i) {
+    if (static_cast<int>(i) == layerIdx) continue;
+    auto& other = pane.products[i];
+
+    bool matchedSub = false;
+    if (isSubtypeNav && !reqSub.empty() && other.sourceName == reqSource) {
+      const auto subs = myData.getSubtypesForProduct(other.sourceName, other.productName);
+      if (std::find(subs.begin(), subs.end(), reqSub) != subs.end()) {
+        other.subtype = reqSub;
+        matchedSub = true;
+      }
+    }
+
+    RecordEntry syncedRec;
+    const std::string catKey = other.subtype.empty() ? "default" : other.subtype;
+    if (myData.findMostCurrentRecordAt(other.sourceName, other.productName, catKey, pane.simTime, syncedRec)) {
+      setLayerRecord(other, syncedRec);
+    } else if (matchedSub) {
+      // Newly matched subtype has all records in the future; bind earliest so subtype stays consistent
+      auto times = myData.getTimesForSubtype(other.sourceName, other.productName, other.subtype);
+      if (!times.empty()) {
+        setLayerRecord(other, times.front());
+      }
+    }
+  }
+
+  if (pane.syncGroup >= 0) {
+    if (isSubtypeNav && !reqSub.empty()) {
+      syncGroupSubtype(pane, reqSub, reqSource);
+    }
+    syncGroupTime(pane);
+  }
+}
+
+void wg_App::stepSelectedLayerTime(DisplayPane& pane, int dir)
+{
+  if (pane.selectedProductIdx < 0 || pane.selectedProductIdx >= static_cast<int>(pane.products.size())) return;
+  auto& layer = pane.products[pane.selectedProductIdx];
+  NavInfo nav = myData.computeNavInfo(layer.sourceName, layer.productName, layer.subtype, layer.currentTime);
+  if (dir < 0 && nav.prevTime.valid) {
+    gotoRecord(pane, pane.selectedProductIdx, nav.prevTime.entry, NavKind::Time);
+  } else if (dir == 1 && nav.nextTime.valid) {
+    gotoRecord(pane, pane.selectedProductIdx, nav.nextTime.entry, NavKind::Time);
+  } else if (dir > 1 && nav.latestTime.valid) {
+    gotoRecord(pane, pane.selectedProductIdx, nav.latestTime.entry, NavKind::Time);
+  }
+}
+
+void wg_App::stepSelectedLayerSubtype(DisplayPane& pane, int dir)
+{
+  if (pane.selectedProductIdx < 0 || pane.selectedProductIdx >= static_cast<int>(pane.products.size())) return;
+  auto& layer = pane.products[pane.selectedProductIdx];
+  NavInfo nav = myData.computeNavInfo(layer.sourceName, layer.productName, layer.subtype, layer.currentTime);
+  if (dir > 0 && nav.nextSubtype.valid) {
+    gotoRecord(pane, pane.selectedProductIdx, nav.nextSubtype.entry, NavKind::SubUp);
+  } else if (dir == -1 && nav.prevSubtype.valid) {
+    gotoRecord(pane, pane.selectedProductIdx, nav.prevSubtype.entry, NavKind::SubDown);
+  } else if (dir < -1 && nav.baseSubtype.valid) {
+    gotoRecord(pane, pane.selectedProductIdx, nav.baseSubtype.entry, NavKind::SubBase);
+  }
+}
+
+RgTime wg_App::effectivePaneSimTime(const DisplayPane& pane) const
+{
+  return pane.hasSimTime ? pane.simTime : myData.globalLatestTime();
+}
+
+void wg_App::syncPaneToSelectedLayer(DisplayPane& pane)
+{
+  if (pane.selectedProductIdx < 0 || pane.selectedProductIdx >= static_cast<int>(pane.products.size())) {
+    return;
+  }
+  const auto& selLayer = pane.products[pane.selectedProductIdx];
+  if (!selLayer.hasRecord) return;
+
+  gotoRecord(pane, pane.selectedProductIdx, selLayer.currentRecord, NavKind::Time);
+}
+
+void wg_App::centerCameraOnProduct(DisplayPane& pane, ProductLayer& layer)
+{
+  if (!layer.hasRecord) {
+    layer.pendingCenterCamera = false;
+    return;
+  }
+  const LoadedProduct* lp = myData.requestProduct(layer.sourceName, layer.currentRecord);
+  if (!lp || !lp->data.isValid()) {
+    if (myData.isProductLoading(layer.sourceName, layer.currentRecord)) {
+      layer.pendingCenterCamera = true;
+    }
+    return;
+  }
+  layer.pendingCenterCamera = false;
+
+  if (lp->data.kind == RgProductData::Kind::Radial && lp->data.radial) {
+    const auto& loc = lp->data.radial->radarLocation;
+    pane.camera.goToLocation(loc.lonDeg, loc.latDeg, 500.0, 0.0, 0.0);
+  } else if (lp->data.kind == RgProductData::Kind::LatLonGrid && lp->data.grid) {
+    const auto& llg = *lp->data.grid;
+    const double latNW = llg.origin.latDeg;
+    const double lonNW = llg.origin.lonDeg;
+    const double latSpan = static_cast<double>(llg.numLats) * llg.latSpacingDeg;
+    const double lonSpan = static_cast<double>(llg.numLons) * llg.lonSpacingDeg;
+    const double latC = latNW - 0.5 * latSpan;
+    const double lonC = lonNW + 0.5 * lonSpan;
+    const double spanKm = std::max(latSpan * 111.2, lonSpan * 111.2 * std::max(0.2, std::cos(degToRad(latC))));
+    pane.camera.goToLocation(lonC, latC, std::clamp(spanKm * 1.35, 250.0, 4000.0), 0.0, 0.0);
+  }
+}
+
+void wg_App::jumpToProductCenter(DisplayPane& pane, int layerIdx)
+{
+  if (layerIdx < 0 || layerIdx >= static_cast<int>(pane.products.size())) return;
+  selectProductInPane(pane, layerIdx);
+  syncPaneToSelectedLayer(pane);
+  centerCameraOnProduct(pane, pane.products[layerIdx]);
+  syncOtherCameras(pane);
+}
+
+SliceProbe& wg_App::sliceProbeForPane(const DisplayPane& pane)
+{
+  (void)pane;
+  return myGlobalSliceProbe;
+}
+
+const SliceProbe& wg_App::sliceProbeForPane(const DisplayPane& pane) const
+{
+  (void)pane;
+  return myGlobalSliceProbe;
+}
+
+void wg_App::retirePaneSliceResources(DisplayPane& pane)
+{
+  myRetiredFBOs.push_back(pane.slice.cappiFbo);
+  pane.slice.cappiFbo = PaneFBO{};
+  myRetiredFBOs.push_back(pane.slice.ppiFbo);
+  pane.slice.ppiFbo = PaneFBO{};
+  myRenderer.retireSliceGPU(pane.slice.vsliceGpu);
+  myRenderer.retireSliceGPU(pane.slice.cappiGpu);
+  pane.slice.volume.reset();
+  pane.slice.clearBuffers();
+}
+
+void wg_App::setPaneShowVerticalSlice(DisplayPane& pane, bool show)
+{
+  pane.slice.showVerticalSlice = show;
+  if (show) {
+    pane.slice.showSliceLine = true;
+    pane.slice.showWorldVSlice = true;
+    pane.slice.lastVSliceGeomGen = 0;
+  } else {
+    pane.slice.showSliceLine = false;
+    pane.slice.showWorldVSlice = false;
+  }
+}
+
+void wg_App::setPaneShowCappiView(DisplayPane& pane, bool show)
+{
+  pane.slice.showCappiView = show;
+  if (show) {
+    pane.slice.lastCappiGeomGen = 0;
+  } else {
+    pane.slice.showWorldCappi = false;
+  }
+}
+
+void wg_App::pinPaneToolsProduct(DisplayPane& pane, const std::string& sourceName,
+                                 const std::string& productName)
+{
+  pane.slice.pinProduct = true;
+  pane.slice.pinnedSourceName = sourceName;
+  pane.slice.pinnedProductName = productName;
+}
+
+void wg_App::unpinPaneToolsProduct(DisplayPane& pane)
+{
+  pane.slice.pinProduct = false;
+  pane.slice.pinnedSourceName.clear();
+  pane.slice.pinnedProductName.clear();
+}
+
+bool wg_App::isPaneToolsPinnedTo(const DisplayPane& pane, const ProductLayer& layer) const
+{
+  return pane.slice.pinProduct &&
+         layer.sourceName == pane.slice.pinnedSourceName &&
+         layer.productName == pane.slice.pinnedProductName;
+}
+
+const ProductLayer* wg_App::resolvePaneSliceTarget(const DisplayPane& pane) const
+{
+  if (pane.slice.pinProduct && !pane.slice.pinnedSourceName.empty() && !pane.slice.pinnedProductName.empty()) {
+    for (const auto& pl : pane.products) {
+      if (pl.sourceName == pane.slice.pinnedSourceName && pl.productName == pane.slice.pinnedProductName) {
+        return &pl;
+      }
+    }
+    return nullptr;
+  }
+
+  if (pane.selectedProductIdx >= 0 && pane.selectedProductIdx < static_cast<int>(pane.products.size())) {
+    return &pane.products[pane.selectedProductIdx];
+  }
+  return nullptr;
+}
+
+const LoadedProduct* wg_App::resolvePaneLegendProduct(const DisplayPane& pane)
+{
+  if (!pane.showLegend) return nullptr;
+  if (pane.selectedProductIdx < 0 ||
+      pane.selectedProductIdx >= static_cast<int>(pane.products.size())) {
+    return nullptr;
+  }
+  const size_t idx = static_cast<size_t>(pane.selectedProductIdx);
+  if (!shouldProductShow(pane, idx)) return nullptr;
+  const ProductLayer& pl = pane.products[idx];
+  if (!pl.hasRecord) return nullptr;
+  const LoadedProduct* lp = myData.requestProduct(pl.sourceName, pl.currentRecord);
+  if (!lp || lp->data.kind != RgProductData::Kind::Radial || !lp->data.radial) return nullptr;
+  if (lp->data.radial->numRadials == 0 || lp->data.radial->numGates == 0) return nullptr;
+  return lp;
+}
+
+const LoadedProduct* wg_App::resolvePaneLatLonGridProduct(const DisplayPane& pane)
+{
+  if (!pane.showLatLonGrid) return nullptr;
+  if (pane.selectedProductIdx < 0 ||
+      pane.selectedProductIdx >= static_cast<int>(pane.products.size())) {
+    return nullptr;
+  }
+  const size_t idx = static_cast<size_t>(pane.selectedProductIdx);
+  if (!shouldProductShow(pane, idx)) return nullptr;
+  const ProductLayer& pl = pane.products[idx];
+  if (!pl.hasRecord) return nullptr;
+  const LoadedProduct* lp = myData.requestProduct(pl.sourceName, pl.currentRecord);
+  if (!lp || lp->data.kind != RgProductData::Kind::LatLonGrid || !lp->data.grid) return nullptr;
+  if (lp->data.grid->numLats == 0 || lp->data.grid->numLons == 0) return nullptr;
+  return lp;
+}
+
+SliceSupportStatus wg_App::evaluateProductSliceSupport(const ProductLayer& layer, std::string& outDetail) const
+{
+  if (!layer.hasRecord) {
+    outDetail = "No record loaded for " + myData.getShortName(layer.productName);
+    return SliceSupportStatus::NoProduct;
+  }
+
+  const LoadedProduct* lp = const_cast<wg_DataManager&>(myData).requestProduct(layer.sourceName, layer.currentRecord);
+  if (!lp) {
+    if (myData.isProductLoading(layer.sourceName, layer.currentRecord)) {
+      outDetail = "Loading " + myData.getShortName(layer.productName) + "...";
+      return SliceSupportStatus::Loading;
+    }
+    outDetail = "Vertical Slice unavailable for " + myData.getShortName(layer.productName);
+    return SliceSupportStatus::Unsupported;
+  }
+
+  if (!lp->data.isValid()) {
+    outDetail = "Vertical Slice unavailable for " + myData.getShortName(layer.productName);
+    return SliceSupportStatus::Unsupported;
+  }
+
+  if (lp->data.kind == RgProductData::Kind::Radial) {
+    outDetail.clear();
+    return SliceSupportStatus::Supported;
+  }
+
+  if (lp->data.kind == RgProductData::Kind::LatLonGrid) {
+    const auto subtypes = myData.getSubtypesForProduct(layer.sourceName, layer.productName);
+    if (subtypes.size() > 1) {
+      outDetail.clear();
+      return SliceSupportStatus::Supported;
+    }
+    outDetail = "Vertical Slice unavailable for 2D grid " + myData.getShortName(layer.productName);
+    return SliceSupportStatus::Unsupported;
+  }
+
+  outDetail = "Vertical Slice unavailable for " + myData.getShortName(layer.productName);
+  return SliceSupportStatus::Unsupported;
+}
+
+void wg_App::updatePaneSliceVolumeAndBuffers(DisplayPane& pane, double dtSec)
+{
+  SliceProbe& probe = sliceProbeForPane(pane);
+  PaneSliceState& ps = pane.slice;
+
+  if (!ps.needsVolume() && !ps.showSliceLine) {
+    ps.supportStatus = SliceSupportStatus::NoProduct;
+    ps.statusDetail.clear();
+    ps.boundSourceName.clear();
+    ps.boundProductName.clear();
+    ps.volume.reset();
+    ps.volumeLoading = false;
+    return;
+  }
+
+  const ProductLayer* target = resolvePaneSliceTarget(pane);
+  if (!target) {
+    ps.supportStatus = SliceSupportStatus::NoProduct;
+    ps.statusDetail = ps.pinProduct ? "Pinned product is no longer in pane" : "Select a product to slice";
+    ps.boundSourceName.clear();
+    ps.boundProductName.clear();
+    ps.volume.reset();
+    ps.volumeLoading = false;
+    return;
+  }
+
+  ps.boundSourceName = target->sourceName;
+  ps.boundProductName = target->productName;
+  ps.boundRecord = target->currentRecord;
+
+  std::string detail;
+  ps.supportStatus = evaluateProductSliceSupport(*target, detail);
+  ps.statusDetail = std::move(detail);
+
+  if (ps.supportStatus != SliceSupportStatus::Supported) {
+    ps.volume.reset();
+    ps.volumeLoading = false;
+    return;
+  }
+
+  if (!ps.needsVolume()) {
+    return;
+  }
+
+  if ((ps.showWorldCappi && !ps.showCappiView) && pane.fbo.width > 0 && pane.fbo.height > 0) {
+    const double aspect = static_cast<double>(pane.fbo.width) / static_cast<double>(pane.fbo.height);
+    ps.cappiCamera.goToLocation(pane.camera.lonDeg(), pane.camera.latDeg(), pane.camera.heightKm(), 0.0, 0.0);
+    ps.cappiCamera.setFlatProjection(true);
+    ps.updateCAPPIBoundsFromCamera(probe, ps.cappiCamera, aspect, pane.fbo.width, pane.fbo.height);
+  }
+
+  const bool wantSrm = probe.applySrm &&
+                       isVelocityProductName(target->productName) &&
+                       (probe.srmDirectionDeg != 0.0f || probe.srmSpeedMs != 0.0f);
+
+  RgVolumeRequest req;
+  req.sourceName = target->sourceName;
+  req.currentRec = target->currentRecord;
+  req.activeProductName = target->productName;
+  req.useVirtualVolume = probe.useVirtualVolume;
+  req.applySrm = wantSrm;
+  req.srmSpeedMs = probe.srmSpeedMs;
+  req.srmDirectionDeg = probe.srmDirectionDeg;
+
+  std::string reqSig = target->sourceName + "|" + target->productName + "|" +
+                       target->currentRecord.subtype + "|" + target->currentRecord.timeStr + "|" +
+                       (probe.useVirtualVolume ? "V|" : "T|");
+  if (wantSrm) {
+    char srmBuf[64];
+    std::snprintf(srmBuf, sizeof(srmBuf), "SRM:%.2f:%.2f|", probe.srmDirectionDeg, probe.srmSpeedMs);
+    reqSig += srmBuf;
+  }
+
+  bool loading = false;
+  bool failed = false;
+  auto vol = myVolumeCache.requestVolume(myBackend, req, reqSig, loading, failed);
+  ps.volumeLoading = loading;
+
+  if (failed) {
+    ps.supportStatus = SliceSupportStatus::Unsupported;
+    ps.statusDetail = "Volume unavailable for " + myData.getShortName(target->productName);
+    ps.volume.reset();
+    return;
+  }
+
+  if (!vol) {
+    return;
+  }
+
+  const bool volChanged = (ps.volume != vol) ||
+                          (ps.lastSampledVolumeKey != vol->cacheKey) ||
+                          (ps.boundApplySrm != wantSrm);
+  ps.volume = vol;
+  ps.boundApplySrm = wantSrm;
+
+  probe.maxHeightKm = std::max(probe.maxHeightKm, vol->maxHeightKm);
+  probe.vsliceHeightKm = std::clamp(probe.vsliceHeightKm, probe.minHeightKm, probe.maxHeightKm);
+  probe.cappiHeightKm = std::clamp(probe.cappiHeightKm, probe.minHeightKm, probe.maxHeightKm);
+
+  const bool needVSlice = (ps.showVerticalSlice || ps.showWorldVSlice) &&
+                          (volChanged || ps.lastVSliceGeomGen != probe.vsliceGeomGen || ps.lastOptionsGen != probe.optionsGen);
+  const bool needCappi = (ps.showCappiView || ps.showWorldCappi) && ps.cappiBoxValid &&
+                         (volChanged || ps.lastCappiGeomGen != probe.cappiGeomGen || ps.lastOptionsGen != probe.optionsGen);
+
+  if (volChanged) {
+    ps.lastSampledVolumeKey = vol->cacheKey;
+  }
+  if (needVSlice) {
+    ps.vsliceBuf.meshDirty = true;
+    if (probe.mode == VSliceMode::LineFinished) {
+      ps.requestSampleAndRefine(probe, false);
+    }
+    ps.lastVSliceGeomGen = probe.vsliceGeomGen;
+  }
+  if (needCappi) {
+    ps.cappiBuf.meshDirty = true;
+    ps.requestSampleAndRefine(probe, true);
+    ps.lastCappiGeomGen = probe.cappiGeomGen;
+  }
+  ps.lastOptionsGen = probe.optionsGen;
+
+  ps.stepRefinement(probe, dtSec, 12.0);
+  ps.rebuildMeshIfNeeded(probe, false, pane.flatProjection);
+  ps.rebuildMeshIfNeeded(probe, true, pane.flatProjection);
+  myRenderer.syncSliceGPU(ps.vsliceGpu, ps.vsliceBuf.texW, ps.vsliceBuf.texH,
+                          ps.vsliceBuf.rgba, ps.vsliceBuf.texGen,
+                          ps.vsliceBuf.mesh, ps.vsliceBuf.meshGen);
+  myRenderer.syncSliceGPU(ps.cappiGpu, ps.cappiBuf.texW, ps.cappiBuf.texH,
+                          ps.cappiBuf.rgba, ps.cappiBuf.texGen,
+                          ps.cappiBuf.mesh, ps.cappiBuf.meshGen);
+}
+
+void wg_App::syncOtherCameras(const DisplayPane& sourcePane)
+{
+  const int groupMode = (sourcePane.syncGroup >= 0 && sourcePane.syncGroup < kNumSyncGroups)
+                          ? mySyncGroups[sourcePane.syncGroup].howToSyncCamera
+                          : 0;
+  if (groupMode == static_cast<int>(CameraSyncMode::None)) return;
+
+  double lon, lat, ht, rot, tilt;
+  sourcePane.camera.getCamera(lon, lat, ht, rot, tilt);
+  for (auto& p : myPanes) {
+    if (p.id == sourcePane.id) continue;
+    const bool sameGroup = (sourcePane.syncGroup >= 0 && p.syncGroup == sourcePane.syncGroup);
+    if (!sameGroup) continue;
+
+    double tLon, tLat, tHt, tRot, tTilt;
+    p.camera.getCamera(tLon, tLat, tHt, tRot, tTilt);
+    switch (static_cast<CameraSyncMode>(groupMode)) {
+      case CameraSyncMode::FullCamera:
+        p.camera.goToLocation(lon, lat, ht, rot, tilt);
+        p.flatProjection = sourcePane.flatProjection;
+        p.camera.setFlatProjection(sourcePane.flatProjection);
+        break;
+      case CameraSyncMode::LatLonOnly:
+        p.camera.goToLocation(lon, lat, tHt, tRot, tTilt);
+        break;
+      case CameraSyncMode::HeightOnly:
+        p.camera.goToLocation(tLon, tLat, ht, tRot, tTilt);
+        break;
+      case CameraSyncMode::LatLonHeight:
+        p.camera.goToLocation(lon, lat, ht, tRot, tTilt);
+        break;
+      case CameraSyncMode::None:
+      default:
+        break;
+    }
+  }
+}
+
+void wg_App::setPaneFlatProjection(DisplayPane& pane, bool flat)
+{
+  pane.flatProjection = flat;
+  pane.camera.setFlatProjection(flat);
+  if (flat) {
+    pane.camera.planView();
+  }
+  syncOtherCameras(pane);
+}
+
+void wg_App::checkAutoExitFlatOnTilt(DisplayPane& pane)
+{
+  if (pane.flatProjection && pane.camera.tiltRad() >= kFlatTiltThresholdRad) {
+    pane.flatProjection = false;
+    pane.camera.setFlatProjection(false);
+  }
+}
+
+void wg_App::setPaneSyncGroup(DisplayPane& pane, int groupId)
+{
+  const int normalized = (groupId >= 0 && groupId < kNumSyncGroups) ? groupId : -1;
+  if (pane.syncGroup == normalized) return;
+  pane.syncGroup = normalized;
+  if (normalized < 0) return;
+
+  const SyncGroupPrefs& sg = mySyncGroups[normalized];
+  for (const auto& other : myPanes) {
+    if (other.id == pane.id || other.syncGroup != normalized) continue;
+    double lon = 0.0, lat = 0.0, ht = 0.0, rot = 0.0, tilt = 0.0;
+    other.camera.getCamera(lon, lat, ht, rot, tilt);
+    double tLon = 0.0, tLat = 0.0, tHt = 0.0, tRot = 0.0, tTilt = 0.0;
+    pane.camera.getCamera(tLon, tLat, tHt, tRot, tTilt);
+    switch (static_cast<CameraSyncMode>(sg.howToSyncCamera)) {
+      case CameraSyncMode::FullCamera:
+        pane.camera.goToLocation(lon, lat, ht, rot, tilt);
+        pane.flatProjection = other.flatProjection;
+        pane.camera.setFlatProjection(other.flatProjection);
+        break;
+      case CameraSyncMode::LatLonOnly:
+        pane.camera.goToLocation(lon, lat, tHt, tRot, tTilt);
+        break;
+      case CameraSyncMode::HeightOnly:
+        pane.camera.goToLocation(tLon, tLat, ht, tRot, tTilt);
+        break;
+      case CameraSyncMode::LatLonHeight:
+        pane.camera.goToLocation(lon, lat, ht, tRot, tTilt);
+        break;
+      case CameraSyncMode::None:
+      default:
+        break;
+    }
+    pane.showColorKey = other.showColorKey;
+    pane.showReadout = other.showReadout;
+    if (sg.syncTime && other.hasSimTime) {
+      setPaneSimTime(pane, other.simTime, false);
+    }
+    break;
+  }
+}
+
+void wg_App::setPaneShowReadout(DisplayPane& pane, bool enabled)
+{
+  pane.showReadout = enabled;
+  if (pane.syncGroup < 0) return;
+  for (auto& p : myPanes) {
+    if (p.syncGroup == pane.syncGroup) {
+      p.showReadout = enabled;
+    }
+  }
+}
+
+void wg_App::setPaneSimTime(DisplayPane& pane, const RgTime& targetTime, bool propagateToGroup)
+{
+  pane.simTime = targetTime;
+  pane.hasSimTime = true;
+
+  for (size_t i = 0; i < pane.products.size(); ++i) {
+    auto& pl = pane.products[i];
+    RecordEntry rec;
+    const std::string catKey = pl.subtype.empty() ? "default" : pl.subtype;
+    if (myData.findMostCurrentRecordAt(pl.sourceName, pl.productName, catKey, targetTime, rec)) {
+      setLayerRecord(pl, rec);
+    } else if (!pl.hasRecord) {
+      auto times = myData.getTimesForSubtype(pl.sourceName, pl.productName, pl.subtype);
+      if (!times.empty()) {
+        setLayerRecord(pl, times.front());
+      }
+    }
+  }
+
+  if (propagateToGroup && pane.syncGroup >= 0) {
+    syncGroupTime(pane);
+  }
+}
+
+void wg_App::syncGroupTime(const DisplayPane& sourcePane)
+{
+  if (sourcePane.syncGroup < 0 || sourcePane.syncGroup >= kNumSyncGroups) return;
+  if (!mySyncGroups[sourcePane.syncGroup].syncTime) return;
+  const RgTime target = effectivePaneSimTime(sourcePane);
+  for (auto& p : myPanes) {
+    if (p.id == sourcePane.id || p.syncGroup != sourcePane.syncGroup) continue;
+    setPaneSimTime(p, target, false);
+  }
+}
+
+void wg_App::syncGroupSubtype(const DisplayPane& sourcePane, const std::string& subtype, const std::string& sourceName)
+{
+  if (sourcePane.syncGroup < 0 || sourcePane.syncGroup >= kNumSyncGroups || subtype.empty()) return;
+  const SyncGroupPrefs& sg = mySyncGroups[sourcePane.syncGroup];
+  if (!sg.syncSubtype && !sg.syncSources) return;
+
+  const std::string filterSource = sg.syncSources ? std::string() : sourceName;
+  const RgTime sim = effectivePaneSimTime(sourcePane);
+  for (auto& p : myPanes) {
+    if (p.id == sourcePane.id || p.syncGroup != sourcePane.syncGroup) continue;
+    for (auto& pl : p.products) {
+      if (!filterSource.empty() && pl.sourceName != filterSource) continue;
+      const auto subs = myData.getSubtypesForProduct(pl.sourceName, pl.productName);
+      if (std::find(subs.begin(), subs.end(), subtype) == subs.end()) continue;
+      pl.subtype = subtype;
+      RecordEntry rec;
+      if (myData.findMostCurrentRecordAt(pl.sourceName, pl.productName, subtype, sim, rec)) {
+        setLayerRecord(pl, rec);
+      } else {
+        auto times = myData.getTimesForSubtype(pl.sourceName, pl.productName, subtype);
+        if (!times.empty()) {
+          setLayerRecord(pl, times.front());
+        }
+      }
+    }
+  }
+}
+
+} // namespace w2sdl

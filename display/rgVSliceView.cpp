@@ -1,0 +1,907 @@
+#include "rgApp.h"
+
+#include "util/sokol_imgui.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+
+namespace w2sdl
+{
+
+namespace
+{
+
+void drawSlicePlaceholder(ImDrawList* dl,
+                          const ImVec2& vMin,
+                          const ImVec2& vMax,
+                          const char* title,
+                          const std::string& message,
+                          const char* hitId,
+                          bool& outWantActivate)
+{
+  outWantActivate = false;
+  const float vw = std::max(1.0f, vMax.x - vMin.x);
+  const float vh = std::max(1.0f, vMax.y - vMin.y);
+
+  dl->PushClipRect(vMin, vMax, true);
+  dl->AddRectFilled(vMin, vMax, IM_COL32(8, 10, 14, 255));
+  dl->AddRect(vMin, vMax, IM_COL32(70, 78, 92, 255));
+  dl->AddText(ImVec2(vMin.x + 8.0f, vMin.y + 6.0f), IM_COL32(210, 215, 225, 255), title);
+
+  const char* msg = message.empty() ? "No volumetric product selected" : message.c_str();
+  const float wrapW = std::max(60.0f, vw - 24.0f);
+  ImFont* font = ImGui::GetFont();
+  const float fSize = ImGui::GetFontSize();
+  const ImVec2 msgSz = font
+    ? font->CalcTextSizeA(fSize, FLT_MAX, wrapW, msg)
+    : ImGui::CalcTextSize(msg);
+  const ImVec2 msgPos(vMin.x + std::max(12.0f, (vw - msgSz.x) * 0.5f),
+                      vMin.y + std::max(fSize + 14.0f, (vh - msgSz.y) * 0.5f));
+  if (font) {
+    dl->AddText(font, fSize, msgPos, IM_COL32(155, 165, 180, 255), msg, nullptr, wrapW);
+  } else {
+    dl->AddText(msgPos, IM_COL32(155, 165, 180, 255), msg);
+  }
+  dl->PopClipRect();
+
+  ImGui::SetCursorScreenPos(vMin);
+  ImGui::InvisibleButton(hitId, ImVec2(vw, vh));
+  if (ImGui::IsItemHovered() &&
+      (ImGui::IsMouseClicked(ImGuiMouseButton_Left) ||
+       ImGui::IsMouseClicked(ImGuiMouseButton_Middle))) {
+    outWantActivate = true;
+  }
+}
+
+void drawSliceLegendFrame(
+  ImDrawList* dl,
+  const ImVec2& viewMin,
+  const ImVec2& viewMax,
+  const char* title,
+  double horizLenKm,
+  double vertLenKm,
+  bool vertIsHeight,
+  double curHeightKm,
+  double maxHeightKm,
+  bool englishUnits,
+  double startLat,
+  double startLon,
+  double endLat,
+  double endLon,
+  const char* idPrefix,
+  bool& draggingHeightBar,
+  double& inOutHeightKm,
+  bool& outHeightChanged,
+  bool& outHeightReleased,
+  bool& outWantActivate,
+  ImVec2& outDataMin,
+  ImVec2& outDataMax)
+{
+  outHeightChanged = false;
+  outHeightReleased = false;
+  outWantActivate = false;
+
+  const float vw = std::max(1.0f, viewMax.x - viewMin.x);
+  const float vh = std::max(1.0f, viewMax.y - viewMin.y);
+  dl->PushClipRect(viewMin, viewMax, true);
+  dl->AddRectFilled(viewMin, viewMax, IM_COL32(0, 0, 0, 255));
+
+  const float fh = ImGui::GetFontSize();
+  const double horizDisp = englishUnits ? (horizLenKm / 1.852) : horizLenKm;
+  const double vertDisp = vertIsHeight
+                            ? (englishUnits ? (vertLenKm * 3.280839895013123) : vertLenKm)
+                            : (englishUnits ? (vertLenKm / 1.852) : vertLenKm);
+  const double hDisp = englishUnits ? (curHeightKm * 3.280839895013123) : curHeightKm;
+  const double hMaxDisp = englishUnits ? (maxHeightKm * 3.280839895013123) : maxHeightKm;
+
+  const char* horizUnit = englishUnits ? "Nmi" : "Km";
+  const char* vertUnit = vertIsHeight ? (englishUnits ? "Kft" : "Km") : (englishUnits ? "Nmi" : "Km");
+  const char* htUnit = englishUnits ? "Kft" : "Km";
+
+  constexpr int kNumTicks = 4;
+  constexpr float kTickLen = 5.0f;
+
+  char vLabels[kNumTicks + 1][24];
+  float maxLeftW = 24.0f;
+  for (int i = 0; i <= kNumTicks; ++i) {
+    const double val = (vertDisp * static_cast<double>(i)) / static_cast<double>(kNumTicks);
+    if (vertDisp > 5.0) {
+      std::snprintf(vLabels[i], sizeof(vLabels[i]), "%d", static_cast<int>(val));
+    } else {
+      std::snprintf(vLabels[i], sizeof(vLabels[i]), "%.2f", val);
+    }
+    maxLeftW = std::max(maxLeftW, ImGui::CalcTextSize(vLabels[i]).x + kTickLen + 5.0f);
+  }
+
+  const float topMargin = fh + 4.0f;
+  const float bottomMargin = 2.0f * (fh + 2.0f) + 6.0f;
+  const float rightMargin = 26.0f;
+
+  outDataMin = ImVec2(viewMin.x + std::min(maxLeftW, vw * 0.35f), viewMin.y + topMargin);
+  outDataMax = ImVec2(std::max(outDataMin.x + 12.0f, viewMax.x - rightMargin),
+                      std::max(outDataMin.y + 12.0f, viewMax.y - bottomMargin));
+
+  const float dw = outDataMax.x - outDataMin.x;
+  const float dh = outDataMax.y - outDataMin.y;
+
+  // Title (top-left) and Ht caption (top-right)
+  char htBuf[64];
+  std::snprintf(htBuf, sizeof(htBuf), "Ht: %.2f of %.2f %s", hDisp, hMaxDisp, htUnit);
+  const ImVec2 htSz = ImGui::CalcTextSize(htBuf);
+  const float maxTitleX = outDataMax.x - htSz.x - 10.0f;
+  dl->PushClipRect(ImVec2(outDataMin.x, viewMin.y), ImVec2(std::max(outDataMin.x + 20.0f, maxTitleX), outDataMin.y), true);
+  dl->AddText(ImVec2(outDataMin.x + 4.0f, viewMin.y + 2.0f), IM_COL32(255, 255, 255, 255), title);
+  dl->PopClipRect();
+  if (outDataMin.x + 30.0f + htSz.x < outDataMax.x) {
+    dl->AddText(ImVec2(outDataMax.x - htSz.x - 2.0f, viewMin.y + 2.0f),
+                IM_COL32(255, 255, 255, 255), htBuf);
+  }
+
+  // Horizontal ticks & labels
+  for (int i = 0; i <= kNumTicks; ++i) {
+    const float tx = outDataMin.x + (dw - 1.0f) * (static_cast<float>(i) / static_cast<float>(kNumTicks));
+    dl->AddLine(ImVec2(tx, outDataMax.y - kTickLen), ImVec2(tx, outDataMax.y + kTickLen),
+                IM_COL32(255, 255, 255, 255), 1.0f);
+    const double val = (horizDisp * static_cast<double>(i)) / static_cast<double>(kNumTicks);
+    char hLbl[24];
+    if (horizDisp > 5.0) {
+      std::snprintf(hLbl, sizeof(hLbl), "%d", static_cast<int>(val));
+    } else {
+      std::snprintf(hLbl, sizeof(hLbl), "%.2f", val);
+    }
+    const float lw = ImGui::CalcTextSize(hLbl).x;
+    const float lx = std::clamp(tx - lw * 0.5f, outDataMin.x, outDataMax.x - lw);
+    dl->AddText(ImVec2(lx, outDataMax.y + kTickLen + 1.0f), IM_COL32(255, 255, 255, 255), hLbl);
+  }
+
+  // Vertical ticks & labels (0 at bottom, max at top)
+  for (int i = 0; i <= kNumTicks; ++i) {
+    const float ty = outDataMax.y - (dh - 1.0f) * (static_cast<float>(i) / static_cast<float>(kNumTicks));
+    dl->AddLine(ImVec2(outDataMin.x - kTickLen, ty), ImVec2(outDataMin.x, ty),
+                IM_COL32(255, 255, 255, 255), 1.0f);
+    const float lw = ImGui::CalcTextSize(vLabels[i]).x;
+    const float ly = std::clamp(ty - fh * 0.5f, outDataMin.y, outDataMax.y - fh);
+    dl->AddText(ImVec2(outDataMin.x - kTickLen - lw - 2.0f, ly),
+                IM_COL32(255, 255, 255, 255), vLabels[i]);
+  }
+
+  // Bottom footer: units (left) and lat/lon span (right)
+  char unitBuf[32];
+  std::snprintf(unitBuf, sizeof(unitBuf), "%s/%s", vertUnit, horizUnit);
+  const float footerY = viewMax.y - fh - 2.0f;
+  dl->AddText(ImVec2(viewMin.x + 4.0f, footerY), IM_COL32(255, 255, 255, 255), unitBuf);
+  char llBuf[64];
+  std::snprintf(llBuf, sizeof(llBuf), "%5.2f/%6.2f to %5.2f/%6.2f",
+                startLat, startLon, endLat, endLon);
+  const float llW = ImGui::CalcTextSize(llBuf).x;
+  if (viewMin.x + ImGui::CalcTextSize(unitBuf).x + 14.0f + llW < outDataMax.x) {
+    dl->AddText(ImVec2(outDataMax.x - llW - 2.0f, footerY), IM_COL32(255, 255, 255, 255), llBuf);
+  }
+
+  // Right-side interactive height bar
+  const ImVec2 barMin(outDataMax.x + 5.0f, outDataMin.y);
+  const ImVec2 barMax(std::max(barMin.x + 6.0f, viewMax.x - 5.0f), outDataMax.y);
+  const ImVec2 barSize(barMax.x - barMin.x, barMax.y - barMin.y);
+
+  ImGui::SetCursorScreenPos(barMin);
+  std::string barBtnId = std::string("##hbar_") + idPrefix;
+  ImGui::InvisibleButton(barBtnId.c_str(), barSize);
+  const bool barHovered = ImGui::IsItemHovered();
+  const ImGuiIO& io = ImGui::GetIO();
+
+  if (barHovered && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+    outWantActivate = true;
+    draggingHeightBar = true;
+  }
+  if (draggingHeightBar) {
+    if (ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+      const double frac = std::clamp(static_cast<double>(barMax.y - io.MousePos.y) /
+                                     std::max(1.0, static_cast<double>(barSize.y)),
+                                     0.0, 1.0);
+      const double cand = std::clamp(frac * maxHeightKm, 0.1, maxHeightKm);
+      if (std::abs(cand - inOutHeightKm) > 1e-4) {
+        inOutHeightKm = cand;
+        outHeightChanged = true;
+      }
+    } else {
+      draggingHeightBar = false;
+      outHeightReleased = true;
+    }
+  }
+
+  const double frac = (maxHeightKm > 1e-6)
+                        ? std::clamp(curHeightKm / maxHeightKm, 0.0, 1.0)
+                        : 0.0;
+  const float fillY = barMax.y - static_cast<float>(frac) * barSize.y;
+  dl->AddRectFilled(ImVec2(barMin.x, fillY), barMax, IM_COL32(0, 0, 255, 255));
+  dl->AddRect(barMin, barMax, IM_COL32(255, 255, 255, 255));
+
+  (void)vw;
+  (void)vh;
+  dl->PopClipRect();
+}
+
+void drawBoxHandle(ImDrawList* dl, const ImVec2& center, bool isCircle, bool hilite, float alphaScale)
+{
+  const float r = hilite ? (8.0f * 1.4f) : 8.0f;
+  const unsigned int aFill = static_cast<unsigned int>(
+    std::lround((hilite ? 48.0f : 160.0f) * alphaScale));
+  const unsigned int aOuter = static_cast<unsigned int>(
+    std::lround((hilite ? 160.0f : 255.0f) * alphaScale));
+  const unsigned int aInner = static_cast<unsigned int>(std::lround(255.0f * alphaScale));
+  const ImU32 fillCol = IM_COL32(0, 0, 255, aFill);
+  const ImU32 borderOuter = IM_COL32(255, 0, 0, aOuter);
+  const ImU32 borderInner = IM_COL32(0, 255, 255, aInner);
+
+  if (isCircle) {
+    dl->AddCircleFilled(center, r, fillCol, 20);
+    dl->AddCircle(center, r, borderOuter, 20, 1.5f);
+    dl->AddCircle(center, std::max(1.0f, r - 1.5f), borderInner, 20, 1.0f);
+  } else {
+    dl->AddRectFilled(ImVec2(center.x - r + 1, center.y - r + 1),
+                      ImVec2(center.x + r - 1, center.y + r - 1), fillCol);
+    dl->AddRect(ImVec2(center.x - r, center.y - r),
+                ImVec2(center.x + r, center.y + r), borderOuter, 0.0f, 0, 1.5f);
+    dl->AddRect(ImVec2(center.x - r + 1.5f, center.y - r + 1.5f),
+                ImVec2(center.x + r - 1.5f, center.y + r - 1.5f), borderInner, 0.0f, 0, 1.0f);
+  }
+}
+
+void drawSliceLoadingBadge(ImDrawList* dl, const ImVec2& dataMin, const ImVec2& dataMax,
+                           const char* text)
+{
+  if (!text || !*text) return;
+  const float w = dataMax.x - dataMin.x;
+  const float h = dataMax.y - dataMin.y;
+  if (w < 40.0f || h < 24.0f) return;
+
+  const ImVec2 txtSz = ImGui::CalcTextSize(text);
+  const float padX = 8.0f;
+  const float padY = 4.0f;
+  const float boxW = txtSz.x + padX * 2.0f;
+  const float boxH = txtSz.y + padY * 2.0f;
+  const ImVec2 bMax(dataMax.x - 6.0f, dataMin.y + 6.0f + boxH);
+  const ImVec2 bMin(std::max(dataMin.x + 6.0f, bMax.x - boxW), dataMin.y + 6.0f);
+
+  dl->PushClipRect(dataMin, dataMax, true);
+  dl->AddRectFilled(bMin, bMax, IM_COL32(16, 24, 36, 210), 4.0f);
+  dl->AddRect(bMin, bMax, IM_COL32(90, 150, 230, 220), 4.0f);
+  dl->AddText(ImVec2(bMin.x + padX, bMin.y + padY), IM_COL32(230, 240, 255, 255), text);
+  dl->PopClipRect();
+}
+
+void drawVSliceInstructions(ImDrawList* dl, const ImVec2& dataMin, const ImVec2& dataMax)
+{
+  static const char* kLines[] = {
+    "Drag a line in the world view. Afterwards:",
+    "",
+    "Drag blue boxes to interact.",
+    "World View:",
+    "  -Drag box with shift-key to pan as well",
+    "Ortho View (this window):",
+    "  -Left button: Pan forward/back",
+    "  -Left with shift: Pan left/right",
+    "  -Middle button: Zoom in/out",
+    "  -Middle with shift: Adjust slice height"
+  };
+  dl->PushClipRect(dataMin, dataMax, true);
+  const float lineH = ImGui::GetFontSize() + 4.0f;
+  float y = dataMin.y + 8.0f;
+  const float x = dataMin.x + 6.0f;
+  for (const char* line : kLines) {
+    if (*line != '\0') {
+      dl->AddText(ImVec2(x, y), IM_COL32(255, 255, 255, 255), line);
+    }
+    y += lineH;
+  }
+  dl->PopClipRect();
+}
+
+} // namespace
+
+void wg_App::drawVSlice3DWorldOverlay(const DisplayPane& pane,
+                                      const wg_Camera& cam, bool flatMode,
+                                      ImDrawList* dl, const ImVec2& imgPos,
+                                      const ImVec2& imgSize, double aspect)
+{
+  const SliceProbe& probe = sliceProbeForPane(pane);
+  if (probe.mode != VSliceMode::LineFinished && !probe.draggingNewLine) return;
+  if (probe.vsliceWidthKm() < 0.05) return;
+
+  Vec3d pts[5];
+  probe.getVSliceControlPoints(pts, flatMode);
+
+  ImVec2 sPts[5];
+  bool vis[5];
+  for (int k = 0; k < 5; ++k) {
+    vis[k] = projectECEFToScreen(cam, aspect, imgPos, imgSize, pts[k], sPts[k]);
+  }
+
+  const float lineOp = std::clamp(pane.slice.worldVSliceOpacity, 0.1f, 1.0f);
+  const unsigned int lineA = static_cast<unsigned int>(std::lround(lineOp * 255.0f));
+  const ImU32 lineCol = IM_COL32(255, 255, 255, lineA);
+
+  // Draw curved surface arrow along Start -> End
+  constexpr int kSegs = 10;
+  const double dLon = [&]() {
+    double d = probe.endLon - probe.startLon;
+    while (d > 180.0) d -= 360.0;
+    while (d < -180.0) d += 360.0;
+    return d;
+  }();
+  const double dLat = probe.endLat - probe.startLat;
+  for (int s = 0; s < kSegs; ++s) {
+    const double t0 = static_cast<double>(s) / kSegs;
+    const double t1 = static_cast<double>(s + 1) / kSegs;
+    const Vec3d e0 = latLonHeightToECEF(probe.startLat + dLat * t0, probe.startLon + dLon * t0, 0.35);
+    const Vec3d e1 = latLonHeightToECEF(probe.startLat + dLat * t1, probe.startLon + dLon * t1, 0.35);
+    ImVec2 p0, p1;
+    if (projectECEFToScreen(cam, aspect, imgPos, imgSize, e0, p0) &&
+        projectECEFToScreen(cam, aspect, imgPos, imgSize, e1, p1)) {
+      dl->AddLine(p0, p1, lineCol, 2.0f);
+    }
+  }
+
+  // Arrowhead past End control
+  if (vis[0] && vis[4]) {
+    const double dx = sPts[4].x - sPts[0].x;
+    const double dy = sPts[4].y - sPts[0].y;
+    const double len = std::hypot(dx, dy);
+    if (len > 4.0) {
+      const double ux = dx / len;
+      const double uy = dy / len;
+      const double px = -uy;
+      const double py = ux;
+      const ImVec2 tip(sPts[4].x + static_cast<float>(ux * 14.0),
+                       sPts[4].y + static_cast<float>(uy * 14.0));
+      const ImVec2 w1(sPts[4].x + static_cast<float>(ux * 2.0 + px * 6.0),
+                      sPts[4].y + static_cast<float>(uy * 2.0 + py * 6.0));
+      const ImVec2 w2(sPts[4].x + static_cast<float>(ux * 2.0 - px * 6.0),
+                      sPts[4].y + static_cast<float>(uy * 2.0 - py * 6.0));
+      dl->AddLine(sPts[4], tip, lineCol, 2.0f);
+      dl->AddTriangleFilled(tip, w1, w2, lineCol);
+    }
+  }
+
+  for (int k = 0; k < 5; ++k) {
+    if (!vis[k]) continue;
+    const bool hilite = ((probe.dragOwnerPaneId == pane.id && static_cast<int>(probe.activeHandle) == k) ||
+                         (probe.hoveredPaneId == pane.id && static_cast<int>(probe.hoveredHandle) == k));
+    drawBoxHandle(dl, sPts[k], k == 2, hilite, lineOp);
+  }
+}
+
+bool wg_App::handleVSlice3DWorldInteraction(DisplayPane& pane,
+                                           const wg_Camera& cam, bool flatMode,
+                                           const ImVec2& imgPos, const ImVec2& imgSize,
+                                           double aspect, bool hovered)
+{
+  SliceProbe& probe = sliceProbeForPane(pane);
+  PaneSliceState& ps = pane.slice;
+  ImGuiIO& io = ImGui::GetIO();
+  auto toNDC = [&](const ImVec2& mp, double& nx, double& ny) {
+    nx = ((mp.x - imgPos.x) / std::max(imgSize.x, 1.0f)) * 2.0 - 1.0;
+    ny = 1.0 - ((mp.y - imgPos.y) / std::max(imgSize.y, 1.0f)) * 2.0;
+  };
+
+  if (hovered) {
+    probe.hoveredPaneId = pane.id;
+    probe.hoveredHandle = VSliceControlHandle::None;
+    if (probe.mode == VSliceMode::LineFinished && !probe.draggingNewLine && ps.showSliceLine) {
+      Vec3d pts[5];
+      probe.getVSliceControlPoints(pts, flatMode);
+      for (int k = 0; k < 5; ++k) {
+        ImVec2 sp;
+        if (projectECEFToScreen(cam, aspect, imgPos, imgSize, pts[k], sp)) {
+          if (std::abs(io.MousePos.x - sp.x) <= 10.0f &&
+              std::abs(io.MousePos.y - sp.y) <= 10.0f) {
+            probe.hoveredHandle = static_cast<VSliceControlHandle>(k);
+            break;
+          }
+        }
+      }
+    }
+  } else if (probe.hoveredPaneId == pane.id) {
+    probe.hoveredPaneId = -1;
+    probe.hoveredHandle = VSliceControlHandle::None;
+  }
+
+  if (probe.dragOwnerPaneId == pane.id && ImGui::IsMouseReleased(ImGuiMouseButton_Left)) {
+    if (probe.draggingNewLine || probe.activeHandle != VSliceControlHandle::None) {
+      probe.draggingNewLine = false;
+      probe.activeHandle = VSliceControlHandle::None;
+      probe.dragOwnerPaneId = -1;
+      ps.vsliceBuf.sampling = false;
+      if (probe.vsliceWidthKm() >= 0.5) {
+        probe.mode = VSliceMode::LineFinished;
+        probe.touchVSliceGeom();
+        ps.vsliceBuf.meshDirty = true;
+        ps.startRefinement(probe, false, 400, 240);
+      } else {
+        probe.mode = VSliceMode::StartLine;
+        probe.touchVSliceGeom();
+        ps.vsliceBuf.meshDirty = true;
+      }
+      return true;
+    }
+    probe.dragOwnerPaneId = -1;
+  }
+
+  if (hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+    double nx = 0.0, ny = 0.0, lat = 0.0, lon = 0.0;
+    toNDC(io.MousePos, nx, ny);
+    if (probe.mode == VSliceMode::StartLine && (ps.showVerticalSlice || ps.showSliceLine)) {
+      if (cam.screenToLatLon(nx, ny, aspect, lat, lon)) {
+        probe.beginNewLine(lat, lon, pane.id);
+        ps.vsliceBuf.meshDirty = true;
+        return true;
+      }
+    } else if (ps.showSliceLine &&
+               probe.hoveredPaneId == pane.id &&
+               probe.hoveredHandle != VSliceControlHandle::None) {
+      probe.activeHandle = probe.hoveredHandle;
+      probe.dragOwnerPaneId = pane.id;
+      return true;
+    }
+  }
+
+  if (probe.dragOwnerPaneId == pane.id && ImGui::IsMouseDragging(ImGuiMouseButton_Left, 0.0f)) {
+    if (probe.draggingNewLine || probe.activeHandle != VSliceControlHandle::None) {
+      double nx = 0.0, ny = 0.0, lat = 0.0, lon = 0.0;
+      toNDC(io.MousePos, nx, ny);
+      if (cam.screenToLatLon(nx, ny, aspect, lat, lon)) {
+        probe.moveVSliceHandle(probe.activeHandle, lat, lon);
+        ps.vsliceBuf.meshDirty = true;
+        ps.generateSampleNow(probe, false);
+        ps.lastVSliceGeomGen = probe.vsliceGeomGen;
+      }
+      return !io.KeyShift;
+    }
+  }
+
+  return false;
+}
+
+void wg_App::drawLeftSubViewColumn(DisplayPane& pane,
+                                   const LoadedProduct* tableLoaded,
+                                   const ImVec2& minPt, const ImVec2& maxPt,
+                                   bool& wantActivatePane,
+                                   ReadoutPoint3D& outHoverWorldPt,
+                                   bool& outHasLocalReadout,
+                                   ImVec2& outLocalScreenPt,
+                                   ImVec2& outLocalClipMin,
+                                   ImVec2& outLocalClipMax,
+                                   std::string& outLocalPrefix,
+                                   ReadoutPoint3D& outLocalPt,
+                                   ProductReadoutSample& outLocalSample)
+{
+  wantActivatePane = false;
+  outHoverWorldPt = ReadoutPoint3D{};
+  outHasLocalReadout = false;
+
+  SliceProbe& probe = sliceProbeForPane(pane);
+  PaneSliceState& ps = pane.slice;
+
+  enum SubViewKind { SubVSlice, SubCAPPI, SubPPI, SubTable2D, SubDebug };
+  std::vector<SubViewKind> views;
+  if (ps.showVerticalSlice) views.push_back(SubVSlice);
+  if (ps.showCappiView)     views.push_back(SubCAPPI);
+  if (ps.showPpiView)       views.push_back(SubPPI);
+  if (pane.show2DTable)     views.push_back(SubTable2D);
+  if (ps.showVolumeDebug)   views.push_back(SubDebug);
+  if (views.empty()) return;
+
+  ImDrawList* dl = ImGui::GetWindowDrawList();
+  ImGuiIO& io = ImGui::GetIO();
+  const float totalW = std::max(1.0f, maxPt.x - minPt.x);
+  const float totalH = std::max(1.0f, maxPt.y - minPt.y);
+  const float sepH = 2.0f;
+  const float nViews = static_cast<float>(views.size());
+  const float eachH = std::max(24.0f, (totalH - sepH * (nViews - 1.0f)) / nViews);
+
+  const bool sliceSupported = (ps.supportStatus == SliceSupportStatus::Supported);
+  const std::string dispProd = ps.activeDisplayProductName(probe, myReadoutPrefs.englishUnits);
+  const std::string shortDisp = dispProd.empty() ? std::string() : myData.getShortName(dispProd);
+
+  for (size_t vi = 0; vi < views.size(); ++vi) {
+    const float y0 = minPt.y + static_cast<float>(vi) * (eachH + sepH);
+    const float y1 = (vi + 1 == views.size()) ? maxPt.y : (y0 + eachH);
+    const ImVec2 vMin(minPt.x, y0);
+    const ImVec2 vMax(minPt.x + totalW, y1);
+
+    if (vi > 0) {
+      dl->AddRectFilled(ImVec2(minPt.x, y0 - sepH), ImVec2(maxPt.x, y0), IM_COL32(200, 30, 30, 255));
+    }
+
+    switch (views[vi]) {
+      case SubVSlice: {
+        std::string title = shortDisp.empty()
+          ? std::string("Vertical Slice")
+          : ("Vertical Slice - " + shortDisp);
+        if (ps.pinProduct) title += " [Pinned]";
+        if (!sliceSupported) {
+          bool act = false;
+          drawSlicePlaceholder(dl, vMin, vMax, title.c_str(), ps.statusDetail,
+                               "##vslice_placeholder", act);
+          if (act) wantActivatePane = true;
+          break;
+        }
+
+        ImVec2 dMin, dMax;
+        bool hChanged = false, hReleased = false, wantAct = false;
+        const bool activeLine = (probe.mode == VSliceMode::LineFinished || probe.draggingNewLine);
+        drawSliceLegendFrame(dl, vMin, vMax, title.c_str(),
+                             activeLine ? probe.vsliceWidthKm() : 100.0,
+                             probe.vsliceHeightKm, true,
+                             probe.vsliceHeightKm, probe.maxHeightKm,
+                             myReadoutPrefs.englishUnits,
+                             probe.startLat, probe.startLon, probe.endLat, probe.endLon,
+                             "vs",
+                             probe.draggingVSliceHeight, probe.vsliceHeightKm,
+                             hChanged, hReleased, wantAct, dMin, dMax);
+        if (wantAct) wantActivatePane = true;
+        if (hChanged) {
+          probe.touchVSliceGeom();
+          ps.vsliceBuf.meshDirty = true;
+          ps.generateSampleNow(probe, false);
+          ps.lastVSliceGeomGen = probe.vsliceGeomGen;
+          myDataResPrefs.vsliceLastHeightKm = static_cast<float>(probe.vsliceHeightKm);
+        }
+        if (hReleased) {
+          ps.startRefinement(probe, false, 400, 240);
+        }
+
+        const ImVec2 dSize(std::max(1.0f, dMax.x - dMin.x), std::max(1.0f, dMax.y - dMin.y));
+        if (!activeLine) {
+          drawVSliceInstructions(dl, dMin, dMax);
+        } else {
+          if (ps.vsliceGpu.texView.id != SG_INVALID_ID) {
+            ImGui::SetCursorScreenPos(dMin);
+            ImGui::Image(
+              static_cast<ImTextureID>(simgui_imtextureid_with_sampler(
+                ps.vsliceGpu.texView, myRenderer.nearestClampSampler())),
+              dSize, ImVec2(0, 0), ImVec2(1, 1));
+          }
+
+          ImGui::SetCursorScreenPos(dMin);
+          ImGui::InvisibleButton("##vslice_2d_hit", dSize);
+          const bool hov = ImGui::IsItemHovered();
+          if (hov && (ImGui::IsMouseClicked(ImGuiMouseButton_Left) ||
+                      ImGui::IsMouseClicked(ImGuiMouseButton_Middle))) {
+            wantActivatePane = true;
+          }
+
+          if (hov && std::abs(io.MouseWheel) > 1e-5f) {
+            probe.zoomVSliceOrtho(-io.MouseWheel * 12.0, io.KeyShift);
+            ps.vsliceBuf.meshDirty = true;
+            ps.generateSampleNow(probe, false);
+            ps.vsliceBuf.needRefine = true;
+            ps.lastVSliceGeomGen = probe.vsliceGeomGen;
+          }
+
+          if (ImGui::IsItemActive() && ImGui::IsMouseDragging(ImGuiMouseButton_Left, 0.0f)) {
+            probe.draggingOrthoPan = true;
+            if (std::abs(io.MouseDelta.x) > 0.0f || std::abs(io.MouseDelta.y) > 0.0f) {
+              probe.panVSliceOrtho(io.MouseDelta.x, io.MouseDelta.y,
+                                   static_cast<int>(dSize.x), static_cast<int>(dSize.y), io.KeyShift);
+              ps.vsliceBuf.meshDirty = true;
+              ps.generateSampleNow(probe, false);
+              ps.lastVSliceGeomGen = probe.vsliceGeomGen;
+            }
+          } else if (probe.draggingOrthoPan && ImGui::IsMouseReleased(ImGuiMouseButton_Left)) {
+            probe.draggingOrthoPan = false;
+            ps.startRefinement(probe, false, 400, 240);
+          }
+
+          if (ImGui::IsItemActive() && ImGui::IsMouseDragging(ImGuiMouseButton_Middle, 0.0f)) {
+            probe.draggingOrthoZoom = true;
+            if (std::abs(io.MouseDelta.y) > 0.0f) {
+              probe.zoomVSliceOrtho(io.MouseDelta.y, io.KeyShift);
+              ps.vsliceBuf.meshDirty = true;
+              ps.generateSampleNow(probe, false);
+              ps.lastVSliceGeomGen = probe.vsliceGeomGen;
+            }
+          } else if (probe.draggingOrthoZoom && ImGui::IsMouseReleased(ImGuiMouseButton_Middle)) {
+            probe.draggingOrthoZoom = false;
+            ps.startRefinement(probe, false, 400, 240);
+          }
+
+          if (hov && !probe.draggingOrthoPan && !probe.draggingOrthoZoom) {
+            const double px = static_cast<double>(io.MousePos.x - dMin.x) / std::max(1.0, static_cast<double>(dSize.x));
+            const double py = 1.0 - static_cast<double>(io.MousePos.y - dMin.y) / std::max(1.0, static_cast<double>(dSize.y));
+            double lat = 0.0, lon = 0.0, hKm = 0.0;
+            if (probe.percentToVSliceLocation(px, py, lat, lon, hKm)) {
+              outHoverWorldPt.valid = true;
+              outHoverWorldPt.latDeg = lat;
+              outHoverWorldPt.lonDeg = lon;
+              outHoverWorldPt.heightKm = hKm;
+              outHoverWorldPt.ecef = latLonHeightToECEF(lat, lon, hKm);
+
+              ProductReadoutSample samp;
+              if (ps.volume && ps.volume->sampleReadout(lat, lon, hKm, probe.interpolate, dispProd, myData, samp)) {
+                outHasLocalReadout = true;
+                outLocalScreenPt = io.MousePos;
+                outLocalClipMin = dMin;
+                outLocalClipMax = dMax;
+                outLocalPrefix = "VS:";
+                outLocalPt = outHoverWorldPt;
+                outLocalSample = samp;
+              }
+            }
+          }
+
+          float bc[4];
+          ps.getBorderColor(false, bc);
+          dl->AddRect(dMin, dMax, IM_COL32(static_cast<int>(bc[0] * 255),
+                                           static_cast<int>(bc[1] * 255),
+                                           static_cast<int>(bc[2] * 255), 255));
+        }
+        if (ps.volumeLoading) {
+          drawSliceLoadingBadge(dl, dMin, dMax, "Loading volume...");
+        }
+        break;
+      }
+
+      case SubCAPPI: {
+        std::string title = shortDisp.empty()
+          ? std::string("CAPPI")
+          : ("CAPPI - " + shortDisp);
+        if (ps.pinProduct) title += " [Pinned]";
+        if (!sliceSupported) {
+          bool act = false;
+          drawSlicePlaceholder(dl, vMin, vMax, title.c_str(), ps.statusDetail,
+                               "##cappi_placeholder", act);
+          if (act) wantActivatePane = true;
+          break;
+        }
+
+        ps.cappiCamera.goToLocation(pane.camera.lonDeg(), pane.camera.latDeg(),
+                                    pane.camera.heightKm(), 0.0, 0.0);
+        ImVec2 dMin, dMax;
+        bool hChanged = false, hReleased = false, wantAct = false;
+        drawSliceLegendFrame(dl, vMin, vMax, title.c_str(),
+                             ps.cappiWidthKm(), ps.cappiLatDistKm(), false,
+                             probe.cappiHeightKm, probe.maxHeightKm,
+                             myReadoutPrefs.englishUnits,
+                             ps.cappiMaxLat, ps.cappiMinLon,
+                             ps.cappiMinLat, ps.cappiMaxLon,
+                             "cap",
+                             probe.draggingCAPPIHeight, probe.cappiHeightKm,
+                             hChanged, hReleased, wantAct, dMin, dMax);
+        if (wantAct) wantActivatePane = true;
+
+        const int gw = std::max(1, static_cast<int>(dMax.x - dMin.x));
+        const int gh = std::max(1, static_cast<int>(dMax.y - dMin.y));
+        const ImVec2 dSize(static_cast<float>(gw), static_cast<float>(gh));
+        const double aspect = static_cast<double>(gw) / static_cast<double>(gh);
+        ps.cappiFbo.ensureSize(gw, gh);
+        ps.updateCAPPIBoundsFromCamera(probe, ps.cappiCamera, aspect, gw, gh);
+
+        if (hChanged) {
+          probe.touchCappiGeom();
+          ps.cappiBuf.meshDirty = true;
+          ps.generateSampleNow(probe, true);
+          ps.lastCappiGeomGen = probe.cappiGeomGen;
+          myDataResPrefs.cappiLastHeightKm = static_cast<float>(probe.cappiHeightKm);
+        }
+        if (hReleased) {
+          ps.startRefinement(probe, true, gw, gh);
+        }
+
+        ImGui::SetCursorScreenPos(dMin);
+        ImGui::Image(ps.cappiFbo.imguiTexId(), dSize, ImVec2(0, 1), ImVec2(1, 0));
+
+        if (ps.showSliceLine) {
+          dl->PushClipRect(dMin, dMax, true);
+          drawVSlice3DWorldOverlay(pane, ps.cappiCamera, true, dl, dMin, dSize, aspect);
+          dl->PopClipRect();
+        }
+
+        ImGui::SetCursorScreenPos(dMin);
+        ImGui::InvisibleButton("##cappi_2d_hit", dSize);
+        const bool hov = ImGui::IsItemHovered();
+        if (hov && (ImGui::IsMouseClicked(ImGuiMouseButton_Left) ||
+                    ImGui::IsMouseClicked(ImGuiMouseButton_Middle))) {
+          wantActivatePane = true;
+        }
+
+        auto syncCamBack = [&]() {
+          pane.camera.setLatLon(ps.cappiCamera.latDeg(), ps.cappiCamera.lonDeg());
+          pane.camera.setHeightKm(ps.cappiCamera.heightKm());
+          syncOtherCameras(pane);
+        };
+
+        bool camDragged = false;
+        if (hov && std::abs(io.MouseWheel) > 1e-5f) {
+          const float wScale = (myDisplayPrefs.invertZoomWheel ? -1.0f : 1.0f) *
+                               std::clamp(myDisplayPrefs.zoomWheelSpeed, 0.25f, 3.0f);
+          ps.cappiCamera.zoomWheel(io.MouseWheel * wScale);
+          syncCamBack();
+          camDragged = true;
+        }
+        if (ImGui::IsItemActive() && ImGui::IsMouseDragging(ImGuiMouseButton_Left, 0.0f)) {
+          camDragged = true;
+          if (std::abs(io.MouseDelta.x) > 0.0f || std::abs(io.MouseDelta.y) > 0.0f) {
+            auto toNDC = [&](const ImVec2& mp, double& nx, double& ny) {
+              nx = ((mp.x - dMin.x) / std::max(dSize.x, 1.0f)) * 2.0 - 1.0;
+              ny = 1.0 - ((mp.y - dMin.y) / std::max(dSize.y, 1.0f)) * 2.0;
+            };
+            const ImVec2 curPos = io.MousePos;
+            const ImVec2 prevPos(curPos.x - io.MouseDelta.x, curPos.y - io.MouseDelta.y);
+            double pnx, pny, cnx, cny;
+            toNDC(prevPos, pnx, pny);
+            toNDC(curPos, cnx, cny);
+            ps.cappiCamera.dragPan(pnx, pny, cnx, cny, aspect);
+            syncCamBack();
+          }
+        } else if (ImGui::IsItemActive() && ImGui::IsMouseDragging(ImGuiMouseButton_Middle, 0.0f)) {
+          camDragged = true;
+          if (std::abs(io.MouseDelta.y) > 0.0f) {
+            ps.cappiCamera.zoomDrag(io.MouseDelta.y);
+            syncCamBack();
+          }
+        }
+
+        if (hov && !camDragged) {
+          const double nx = ((io.MousePos.x - dMin.x) / std::max(dSize.x, 1.0f)) * 2.0 - 1.0;
+          const double ny = 1.0 - ((io.MousePos.y - dMin.y) / std::max(dSize.y, 1.0f)) * 2.0;
+          double lat = 0.0, lon = 0.0;
+          if (ps.cappiCamera.screenToLatLon(nx, ny, aspect, lat, lon)) {
+            outHoverWorldPt.valid = true;
+            outHoverWorldPt.latDeg = lat;
+            outHoverWorldPt.lonDeg = lon;
+            outHoverWorldPt.heightKm = probe.cappiHeightKm;
+            outHoverWorldPt.ecef = latLonHeightToECEF(lat, lon, probe.cappiHeightKm);
+
+            ProductReadoutSample samp;
+            if (ps.volume && ps.volume->sampleReadout(lat, lon, probe.cappiHeightKm, probe.interpolate, dispProd, myData, samp)) {
+              outHasLocalReadout = true;
+              outLocalScreenPt = io.MousePos;
+              outLocalClipMin = dMin;
+              outLocalClipMax = dMax;
+              outLocalPrefix = "CAP:";
+              outLocalPt = outHoverWorldPt;
+              outLocalSample = samp;
+            }
+          }
+        }
+
+        float bc[4];
+        ps.getBorderColor(true, bc);
+        dl->AddRect(dMin, dMax, IM_COL32(static_cast<int>(bc[0] * 255),
+                                         static_cast<int>(bc[1] * 255),
+                                         static_cast<int>(bc[2] * 255), 255));
+        if (ps.volumeLoading) {
+          drawSliceLoadingBadge(dl, dMin, dMax, "Loading volume...");
+        }
+        break;
+      }
+
+      case SubPPI: {
+        ps.ppiCamera.goToLocation(pane.camera.lonDeg(), pane.camera.latDeg(),
+                                  pane.camera.heightKm(), 0.0, 0.0);
+        const int pw = std::max(1, static_cast<int>(vMax.x - vMin.x));
+        const int ph = std::max(1, static_cast<int>(vMax.y - vMin.y));
+        const ImVec2 pSize(static_cast<float>(pw), static_cast<float>(ph));
+        const double aspect = static_cast<double>(pw) / static_cast<double>(ph);
+        ps.ppiFbo.ensureSize(pw, ph);
+
+        ImGui::SetCursorScreenPos(vMin);
+        ImGui::Image(ps.ppiFbo.imguiTexId(), pSize, ImVec2(0, 1), ImVec2(1, 0));
+
+        ImGui::SetCursorScreenPos(vMin);
+        ImGui::InvisibleButton("##ppi_2d_hit", pSize);
+        const bool hov = ImGui::IsItemHovered();
+        if (hov && (ImGui::IsMouseClicked(ImGuiMouseButton_Left) ||
+                    ImGui::IsMouseClicked(ImGuiMouseButton_Middle))) {
+          wantActivatePane = true;
+        }
+
+        const bool canInt = (probe.dragOwnerPaneId == pane.id) ||
+                            (sliceSupported && (ps.showSliceLine || (probe.mode == VSliceMode::StartLine && ps.showVerticalSlice)));
+        const bool handled = canInt
+          ? handleVSlice3DWorldInteraction(pane, ps.ppiCamera, true, vMin, pSize, aspect, hov)
+          : false;
+        if (!handled) {
+          auto syncCamBack = [&]() {
+            pane.camera.setLatLon(ps.ppiCamera.latDeg(), ps.ppiCamera.lonDeg());
+            pane.camera.setHeightKm(ps.ppiCamera.heightKm());
+            syncOtherCameras(pane);
+          };
+          if (hov && std::abs(io.MouseWheel) > 1e-5f) {
+            const float wScale = (myDisplayPrefs.invertZoomWheel ? -1.0f : 1.0f) *
+                                 std::clamp(myDisplayPrefs.zoomWheelSpeed, 0.25f, 3.0f);
+            ps.ppiCamera.zoomWheel(io.MouseWheel * wScale);
+            syncCamBack();
+          }
+          if (ImGui::IsItemActive() && ImGui::IsMouseDragging(ImGuiMouseButton_Left, 0.0f)) {
+            const ImVec2 curPos = io.MousePos;
+            const ImVec2 prevPos(curPos.x - io.MouseDelta.x, curPos.y - io.MouseDelta.y);
+            auto toNDC = [&](const ImVec2& mp, double& nx, double& ny) {
+              nx = ((mp.x - vMin.x) / std::max(pSize.x, 1.0f)) * 2.0 - 1.0;
+              ny = 1.0 - ((mp.y - vMin.y) / std::max(pSize.y, 1.0f)) * 2.0;
+            };
+            double pnx, pny, cnx, cny;
+            toNDC(prevPos, pnx, pny);
+            toNDC(curPos, cnx, cny);
+            ps.ppiCamera.dragPan(pnx, pny, cnx, cny, aspect);
+            syncCamBack();
+          } else if (ImGui::IsItemActive() && ImGui::IsMouseDragging(ImGuiMouseButton_Middle, 0.0f)) {
+            ps.ppiCamera.zoomDrag(io.MouseDelta.y);
+            syncCamBack();
+          }
+        }
+
+        dl->PushClipRect(vMin, vMax, true);
+        if (sliceSupported && ps.showSliceLine) {
+          drawVSlice3DWorldOverlay(pane, ps.ppiCamera, true, dl, vMin, pSize, aspect);
+        }
+        std::string ppiLbl = "PPI";
+        const ProductLayer* ppiTarget = resolvePaneSliceTarget(pane);
+        if (ps.pinProduct) {
+          if (ppiTarget) {
+            ppiLbl = "PPI - " + myData.getShortName(ppiTarget->productName) + " [Pinned]";
+          } else if (!ps.pinnedProductName.empty()) {
+            ppiLbl = "PPI - " + myData.getShortName(ps.pinnedProductName) + " [Missing]";
+          } else {
+            ppiLbl = "PPI [Pinned]";
+          }
+        } else if (ppiTarget) {
+          ppiLbl = "PPI - " + myData.getShortName(ppiTarget->productName);
+        }
+        drawOutlinedText(dl, ImVec2(vMin.x + 4.0f, vMin.y + 3.0f),
+                         IM_COL32(255, 255, 255, 255), ppiLbl.c_str());
+        dl->PopClipRect();
+        break;
+      }
+
+      case SubTable2D: {
+        bool tblAct = false;
+        drawPaneTable2D(pane, tableLoaded, vMin, vMax, tblAct);
+        if (tblAct) wantActivatePane = true;
+        break;
+      }
+
+      case SubDebug: {
+        ImGui::SetCursorScreenPos(vMin);
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.03f, 0.04f, 0.06f, 1.0f));
+        if (ImGui::BeginChild("##vslice_debug_view", ImVec2(vMax.x - vMin.x, vMax.y - vMin.y), true)) {
+          if (ImGui::IsWindowHovered() &&
+              (ImGui::IsMouseClicked(ImGuiMouseButton_Left) ||
+               ImGui::IsMouseClicked(ImGuiMouseButton_Middle))) {
+            wantActivatePane = true;
+          }
+          const char* bindMode = ps.pinProduct ? "Pinned" : "Following Selected";
+          ImGui::Text("Slice Probe: %s (%s) | Mode: %s%s",
+                      dispProd.empty() ? "(None)" : dispProd.c_str(),
+                      bindMode,
+                      probe.mode == VSliceMode::LineFinished ? "LINE_FINISHED" : "START_LINE",
+                      ps.volumeLoading ? " | Loading volume..." : "");
+          if (!sliceSupported) {
+            ImGui::TextDisabled("%s", ps.statusDetail.c_str());
+          } else {
+            ImGui::Text("VSlice: %.2f km (H=%.2f/%.2f km) | CAPPI H=%.2f km | Tex %dx%d / %dx%d",
+                        probe.vsliceWidthKm(), probe.vsliceHeightKm, probe.maxHeightKm,
+                        probe.cappiHeightKm,
+                        ps.vsliceBuf.texW, ps.vsliceBuf.texH,
+                        ps.cappiBuf.texW, ps.cappiBuf.texH);
+            ImGui::Text("Volume Cache: %zu / %zu", myVolumeCache.size(), myVolumeCache.capacity());
+            ImGui::Separator();
+            if (ps.volume) {
+              ImGui::Text("Current volume records: %zu", ps.volume->debugRecordLines.size());
+              for (const auto& line : ps.volume->debugRecordLines) {
+                ImGui::TextUnformatted(line.c_str());
+              }
+            }
+          }
+        }
+        ImGui::EndChild();
+        ImGui::PopStyleColor();
+        break;
+      }
+    }
+  }
+}
+
+} // namespace w2sdl

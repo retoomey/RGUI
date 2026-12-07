@@ -1,0 +1,305 @@
+#pragma once
+
+#include "sokol_gfx.h"
+#include "imgui.h"
+#include "rgBackend.h"
+#include "rgCamera.h"
+#include "rgDataManager.h"
+
+#include <cstdint>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace w2sdl
+{
+
+struct PaneFBO
+{
+  int width = 0;
+  int height = 0;
+  sg_image colorImg = {0};
+  sg_image depthImg = {0};
+  sg_view colorAttView = {0};
+  sg_view depthAttView = {0};
+  sg_view texView = {0};
+  sg_buffer overlayVbuf = {0};
+
+  bool ensureSize(int w, int h);
+  void destroy();
+  ImTextureID imguiTexId() const;
+};
+
+struct RenderProductLayer
+{
+  const LoadedProduct* product = nullptr;
+  bool visible = true;
+  bool legend = false;
+  float opacity = 1.0f;
+};
+
+struct RenderMapLayer
+{
+  std::string url;
+  bool isEarth = false;
+  bool visible = true;
+  float r = 1.0f;
+  float g = 1.0f;
+  float b = 1.0f;
+  float opacity = 1.0f;
+};
+
+struct SliceMeshData
+{
+  std::vector<float> posUvVerts;           // 5 floats per vertex: x, y, z, u, v
+  std::vector<uint32_t> indices;
+  std::vector<float> borderLineVerts;      // 3 floats per vertex (pairs of lines)
+  std::vector<float> groundBorderLineVerts; // 3 floats per vertex (pairs of lines)
+};
+
+struct SliceGPU
+{
+  sg_image img = {0};
+  sg_view texView = {0};
+  sg_buffer vbuf = {0};
+  sg_buffer ibuf = {0};
+  int indexCount = 0;
+  sg_buffer borderVbuf = {0};
+  int borderVertCount = 0;
+  sg_buffer groundBorderVbuf = {0};
+  int groundBorderVertCount = 0;
+  int texW = 0;
+  int texH = 0;
+  uint64_t uploadedTexGen = 0;
+  uint64_t uploadedMeshGen = 0;
+  bool valid = false;
+};
+
+struct RenderSliceLayer
+{
+  const SliceGPU* gpu = nullptr;
+  float opacity = 1.0f;
+  float borderColor[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+  bool drawGroundBorder = false;
+};
+
+struct RenderPaneParams
+{
+  int width = 1;
+  int height = 1;
+  const wg_Camera* camera = nullptr;
+  bool flatProjection = false;
+  bool showSpaceBackdrop = true;
+  bool showSpaceSatellites = false;
+  bool depthIntersect3D = true;
+  float earthBrightness = 1.0f;
+  float bgColor[3] = { 0.0f, 0.0f, 0.0f };
+  std::vector<RenderProductLayer> products;
+  std::vector<RenderSliceLayer> cappiSlices;
+  std::vector<RenderSliceLayer> vsliceSlices;
+  std::vector<RenderMapLayer> maps;
+  std::vector<Vec3d> tableOutline;
+  float stipplePhasePx = 0.0f;
+  float tableOutlineOpacity = 1.0f;
+  float legendGridGapKm = 50.0f;
+  int legendLineSize = 1;
+  float legendColor[4] = { 1.0f, 1.0f, 1.0f, 0.85f };
+  int llgGridMode = 0;
+  int llgGridDivisions = 10;
+  float llgGridStepDeg = 1.0f;
+  int llgGridLineSize = 1;
+  float llgGridColor[4] = { 1.0f, 1.0f, 1.0f, 0.85f };
+};
+
+class wg_Renderer
+{
+public:
+  wg_Renderer() = default;
+  ~wg_Renderer();
+
+  bool init(IDataBackend* backend = nullptr);
+  void setBackend(IDataBackend* backend) { myBackend = backend; }
+  void shutdown();
+
+  void advanceTime(double dtSec) { myElapsedSec += dtSec; }
+  void onEarthTextureLoaded(RequestId reqId, const std::string& mapId,
+                            bool ok, RgEarthImage&& img);
+  void onShapefileLoaded(RequestId reqId, const std::string& mapId,
+                         bool ok, RgPolylineSet&& polylines);
+
+  void renderPane(PaneFBO& fbo, const RenderPaneParams& params);
+
+  void syncSliceGPU(SliceGPU& gpu, int texW, int texH,
+                    const std::vector<uint8_t>& rgba, uint64_t texGen,
+                    const SliceMeshData& mesh, uint64_t meshGen);
+  void retireSliceGPU(SliceGPU& gpu);
+  void retireAllProducts();
+  void flushRetiredResources();
+  sg_sampler nearestClampSampler() const { return myNearestClampSampler; }
+
+private:
+  struct VertexPosUV
+  {
+    float x, y, z;
+    float u, v;
+  };
+
+  struct VertexPos
+  {
+    float x, y, z;
+  };
+
+  struct VertexPosDist
+  {
+    float x, y, z;
+    float dist;
+  };
+
+  struct VertexThickLine
+  {
+    float x0, y0, z0;
+    float x1, y1, z1;
+    float side;
+    float endT;
+  };
+
+  struct VertexStarBillboard
+  {
+    float x, y, z;
+    float cx, cy, sizePx;
+    float r, g, b;
+    float phase, speed;
+  };
+
+  struct VertexPosNormCol
+  {
+    float x, y, z;
+    float nx, ny, nz;
+    float r, g, b;
+  };
+
+  struct EarthGPU
+  {
+    std::string path;
+    sg_buffer vbuf = {0};
+    sg_buffer ibuf = {0};
+    sg_image img = {0};
+    sg_view texView = {0};
+    int indexCount = 0;
+    bool valid = false;
+  };
+
+  struct ProductGPU
+  {
+    uint64_t generationId = 0;
+    uint64_t lastUsedTick = 0;
+    bool flatMode = false;
+    sg_buffer vbuf = {0};
+    sg_buffer ibuf = {0};
+    sg_image img = {0};
+    sg_view texView = {0};
+    int indexCount = 0;
+
+    // Optional polar range rings / lat-lon grid legend
+    sg_buffer legendVbuf = {0};
+    int legendVertCount = 0;
+    float legendGapKm = 50.0f;
+    int llgGridMode = -1;
+    int llgGridDivisions = 10;
+    float llgGridStepDeg = 1.0f;
+    bool valid = false;
+  };
+
+  struct ShapefileGPU
+  {
+    std::string path;
+    sg_buffer vbuf = {0};
+    int vertCount = 0;
+    bool valid = false;
+  };
+
+  const EarthGPU* getOrCreateEarth(const std::string& ppmPath);
+  const EarthGPU* getOrCreateFallbackEarth();
+  bool buildEarthGPU(const RgEarthImage& earthImg, EarthGPU& out);
+  const ProductGPU* getOrCreateProduct(const LoadedProduct& prod, bool flatMode,
+                                       bool needLegend, const RenderPaneParams& params);
+  const ShapefileGPU* getOrCreateShapefile(const std::string& shpPath);
+  void buildRadialLegendBuffer(ProductGPU& gpu, const RgRadialData& rs,
+                               bool flatMode, float legendGapKm);
+  void buildLatLonGridLegendBuffer(ProductGPU& gpu, const RgGridData& llg,
+                                   bool flatMode, int mode, int divisions, float stepDeg);
+
+  void destroyEarth(EarthGPU& e);
+  void destroyProduct(ProductGPU& p);
+  void retireProduct(ProductGPU& p);
+  void destroyShapefile(ShapefileGPU& s);
+
+  void initSpaceAssets();
+  void destroySpaceAssets();
+  void renderSpaceStars(const RenderPaneParams& params, double aspect);
+  void renderSpaceAtmosphere(const RenderPaneParams& params, const Mat4f& mvp);
+  void renderSpaceSatellites(const RenderPaneParams& params, const Mat4d& vpMat);
+
+  IDataBackend* myBackend = nullptr;
+  bool myInitialized = false;
+  sg_shader myTexShader = {0};
+  sg_pipeline myEarthPip = {0};
+  sg_pipeline myProdPip = {0};
+  sg_pipeline myProdDepthPip = {0};
+
+  sg_shader myLineShader = {0};
+  sg_pipeline myLinePip = {0};
+  sg_shader myThickLineShader = {0};
+  sg_pipeline myThickLinePip = {0};
+
+  sg_shader myStippleShader = {0};
+  sg_pipeline myStipplePip = {0};
+
+  // Optional 3D Space Backdrop (twinkling stars, limb glow, orbiting satellites + tracks/beacons)
+  sg_shader myStarShader = {0};
+  sg_pipeline myStarPip = {0};
+  sg_pipeline myBeaconPip = {0};
+  sg_shader myAtmoShader = {0};
+  sg_pipeline myAtmoPip = {0};
+  sg_shader mySatShader = {0};
+  sg_pipeline mySatPip = {0};
+  sg_shader myOrbitShader = {0};
+  sg_pipeline myOrbitPip = {0};
+
+  sg_buffer myStarVbuf = {0};
+  int myStarVertCount = 0;
+  sg_buffer myBeaconVbuf = {0};
+  sg_buffer myAtmoVbuf = {0};
+  sg_buffer myAtmoIbuf = {0};
+  int myAtmoIndexCount = 0;
+  sg_buffer mySatVbuf = {0};
+  int mySatVertCount = 0;
+  sg_buffer myOrbitVbuf = {0};
+  int myOrbitVertCount = 0;
+
+  static constexpr size_t kMaxOverlayVerts = 8192;
+  static constexpr size_t kMaxProductCacheEntries = 64;
+  static constexpr double kFailedAssetRetrySec = 5.0;
+
+  sg_sampler myLinearSampler = {0};
+  sg_sampler myNearestWrapUSampler = {0};
+  sg_sampler myNearestClampSampler = {0};
+
+  double myElapsedSec = 0.0;
+  uint64_t myUseTick = 0;
+  EarthGPU myFallbackEarth;
+  std::unordered_map<std::string, EarthGPU> myEarthCache;
+  std::unordered_map<std::string, ProductGPU> myProductCache;
+  std::unordered_map<std::string, ShapefileGPU> myShapefileCache;
+
+  std::unordered_map<std::string, RequestId> myPendingEarthReqs;
+  std::unordered_map<std::string, double> myFailedEarthUntilSec;
+  std::unordered_map<std::string, RequestId> myPendingShapefileReqs;
+  std::unordered_map<std::string, double> myFailedShapefileUntilSec;
+
+  std::vector<sg_view> myRetiredViews;
+  std::vector<sg_image> myRetiredImages;
+  std::vector<sg_buffer> myRetiredBuffers;
+};
+
+} // namespace w2sdl

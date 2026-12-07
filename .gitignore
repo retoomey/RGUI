@@ -1,0 +1,20 @@
+# Out-of-source / CMake generated files
+BUILD/
+BUILD_WEB/
+build/
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+install_manifest.txt
+Makefile
+*_deps/
+*-prefix/
+*.o
+*.lo
+*.a
+*.so
+*.ii
+*.s
+__pycache__/
+.vscode/
+.idea/
