@@ -103,6 +103,9 @@ struct Table2DState
   bool hasTrackedCell = false;
   size_t trackedRow = 0;
   size_t trackedCol = 0;
+  double trackedRowF = 0.5;
+  double trackedColF = 0.5;
+  bool dragging = false;
   bool hasVisibleRange = false;
   size_t firstRow = 0;
   size_t lastRowPlus1 = 0;
@@ -114,6 +117,15 @@ struct Table2DState
   bool hasPinLocation = false;
   double pinLat = 0.0;
   double pinLon = 0.0;
+  bool hasSyncedTarget = false;
+  TableTrackMode lastSyncedMode = TableTrackMode::Mouse;
+  uint64_t lastSyncedGen = 0;
+  double lastSyncedLat = 0.0;
+  double lastSyncedLon = 0.0;
+  double lastSyncedDataW = 0.0;
+  double lastSyncedDataH = 0.0;
+  float lastSyncedCellW = 0.0f;
+  float lastSyncedCellH = 0.0f;
 };
 
 struct Table2DMetrics
@@ -128,6 +140,9 @@ Table2DMetrics computeTable2DMetrics();
 void centerTableOnCell(Table2DState& tbl, size_t row, size_t col,
                        size_t numRows, size_t numCols,
                        const Table2DMetrics& m, double dataW, double dataH);
+void centerTableOnFracCell(Table2DState& tbl, double rowF, double colF,
+                           size_t numRows, size_t numCols,
+                           const Table2DMetrics& m, double dataW, double dataH);
 
 inline bool isEarthUrl(const std::string& url)
 {

@@ -6,6 +6,57 @@
 namespace w2sdl
 {
 
+namespace
+{
+
+double normalizeAz360(double deg)
+{
+  double r = std::fmod(deg, 360.0);
+  if (r < 0.0) r += 360.0;
+  return r;
+}
+
+bool radialRangeAzToFracCell(const RgRadialData& rs, const RadialFrame& rf,
+                             double azDeg, double rangeKm,
+                             double& outRowF, double& outColF)
+{
+  if (rangeKm < rf.minR) return false;
+  const double gateF = (rangeKm - rf.minR) / rf.gateW;
+  if (gateF < 0.0 || gateF >= static_cast<double>(rf.maxGates)) return false;
+  if (rs.azimuths.empty()) return false;
+
+  const double azNorm = normalizeAz360(azDeg);
+  int bestRad = -1;
+  double bestDiff = 3.0;
+  double bestSp = 1.0;
+  const size_t nRad = std::min(rs.numRadials, rs.azimuths.size());
+  for (size_t i = 0; i < nRad; ++i) {
+    double sp = (i < rs.azimuthSpacings.size()) ? static_cast<double>(rs.azimuthSpacings[i]) : 1.0;
+    if (sp <= 0.0 || sp > 10.0) sp = 1.0;
+    const double centerAz = normalizeAz360(static_cast<double>(rs.azimuths[i]) + 0.5 * sp);
+    double diff = std::abs(centerAz - azNorm);
+    if (diff > 180.0) diff = 360.0 - diff;
+    if (diff < bestDiff) {
+      bestDiff = diff;
+      bestRad = static_cast<int>(i);
+      bestSp = sp;
+    }
+  }
+  if (bestRad < 0) return false;
+
+  const double startAz = normalizeAz360(static_cast<double>(rs.azimuths[bestRad]));
+  double delta = azNorm - startAz;
+  while (delta > 180.0) delta -= 360.0;
+  while (delta <= -180.0) delta += 360.0;
+  const double colFrac = std::clamp(delta / bestSp, 0.0, 0.999999);
+
+  outColF = static_cast<double>(bestRad) + colFrac;
+  outRowF = static_cast<double>(rf.maxGates) - gateF;
+  return true;
+}
+
+} // namespace
+
 void productGridDimensions(const RgProductData& dt, size_t& numRows, size_t& numCols)
 {
   numRows = 0;
@@ -372,9 +423,65 @@ bool latLonToProductCell(double latDeg, double lonDeg, const LoadedProduct& prod
   return false;
 }
 
+bool latLonToProductFracCell(double latDeg, double lonDeg, const LoadedProduct& prod,
+                             double& outRowF, double& outColF)
+{
+  if (!prod.data.isValid()) return false;
+
+  if (prod.data.kind == RgProductData::Kind::Radial && prod.data.radial) {
+    const auto& rs = *prod.data.radial;
+    RadialFrame rf;
+    if (!buildRadialFrame(rs, rf)) return false;
+    const Vec3d pt = latLonHeightToECEF(latDeg, lonDeg, 0.25);
+    const double gamma = std::acos(std::clamp(pt.unit().dot(rf.uz), -1.0, 1.0));
+    const double denom = std::cos(gamma + rf.elevRad);
+    if (denom <= 1e-6) return false;
+    const double rangeKm = rf.center.norm() * std::sin(gamma) / denom;
+    Vec3d rel = pt - rf.center;
+    Vec3d horiz = rel - rf.uz * rel.dot(rf.uz);
+    const double azDeg = radToDeg(std::atan2(horiz.dot(rf.ux), horiz.dot(rf.uy)));
+    return radialRangeAzToFracCell(rs, rf, azDeg, rangeKm, outRowF, outColF);
+  }
+
+  if (prod.data.kind == RgProductData::Kind::LatLonGrid && prod.data.grid) {
+    const auto& llg = *prod.data.grid;
+    const size_t rows = llg.numLats;
+    const size_t cols = llg.numLons;
+    if (rows == 0 || cols == 0) return false;
+    const double latNW = llg.origin.latDeg;
+    const double lonNW = llg.origin.lonDeg;
+    const double dLat = llg.latSpacingDeg;
+    const double dLon = llg.lonSpacingDeg;
+    if (std::abs(dLat) < 1e-9 || std::abs(dLon) < 1e-9) return false;
+    const double rowF = (latNW - latDeg) / dLat;
+    const double colF = (lonDeg - lonNW) / dLon;
+    if (rowF < 0.0 || colF < 0.0 ||
+        rowF >= static_cast<double>(rows) || colF >= static_cast<double>(cols)) {
+      return false;
+    }
+    outRowF = rowF;
+    outColF = colF;
+    return true;
+  }
+
+  return false;
+}
+
 bool productCellToLatLon(const LoadedProduct& prod, size_t row, size_t col,
                          bool flatProjection, double& outLatDeg, double& outLonDeg,
                          Vec3d* outEcef)
+{
+  size_t numRows = 0, numCols = 0;
+  productGridDimensions(prod.data, numRows, numCols);
+  if (row >= numRows || col >= numCols) return false;
+  return productFracCellToLatLon(prod, static_cast<double>(row) + 0.5,
+                                 static_cast<double>(col) + 0.5,
+                                 flatProjection, outLatDeg, outLonDeg, outEcef);
+}
+
+bool productFracCellToLatLon(const LoadedProduct& prod, double rowF, double colF,
+                             bool flatProjection, double& outLatDeg, double& outLonDeg,
+                             Vec3d* outEcef)
 {
   if (!prod.data.isValid()) return false;
 
@@ -383,12 +490,19 @@ bool productCellToLatLon(const LoadedProduct& prod, size_t row, size_t col,
     RadialFrame rf;
     if (!buildRadialFrame(rs, rf)) return false;
     const size_t nCols = std::min(rs.numRadials, rs.azimuths.size());
-    if (row >= rf.maxGates || col >= nCols) return false;
-    const size_t gateIdx = rf.maxGates - 1 - row;
-    const double rangeKm = rf.minR + (static_cast<double>(gateIdx) + 0.5) * rf.gateW;
+    if (nCols == 0) return false;
+
+    const double clampedRowF = std::clamp(rowF, 0.0, static_cast<double>(rf.maxGates));
+    const double gateF = static_cast<double>(rf.maxGates) - clampedRowF;
+    const double rangeKm = rf.minR + gateF * rf.gateW;
+
+    const double clampedColF = std::clamp(colF, 0.0, static_cast<double>(nCols));
+    const size_t col = std::min(static_cast<size_t>(std::floor(clampedColF)), nCols - 1);
+    const double colFrac = std::clamp(clampedColF - static_cast<double>(col), 0.0, 1.0);
+
     double azSpacing = (col < rs.azimuthSpacings.size()) ? static_cast<double>(rs.azimuthSpacings[col]) : 1.0;
     if (azSpacing <= 0.0 || azSpacing > 10.0) azSpacing = 1.0;
-    const double azDeg = rs.azimuths[col] + 0.5 * azSpacing;
+    const double azDeg = static_cast<double>(rs.azimuths[col]) + colFrac * azSpacing;
     const Vec3d p = radialConePoint(rf, azDeg, rangeKm, flatProjection, 0.55);
     ecefToLatLon(p, outLatDeg, outLonDeg);
     if (outEcef) *outEcef = p;
@@ -397,9 +511,11 @@ bool productCellToLatLon(const LoadedProduct& prod, size_t row, size_t col,
 
   if (prod.data.kind == RgProductData::Kind::LatLonGrid && prod.data.grid) {
     const auto& llg = *prod.data.grid;
-    if (row >= llg.numLats || col >= llg.numLons) return false;
-    outLatDeg = llg.origin.latDeg - (static_cast<double>(row) + 0.5) * llg.latSpacingDeg;
-    outLonDeg = llg.origin.lonDeg + (static_cast<double>(col) + 0.5) * llg.lonSpacingDeg;
+    if (llg.numLats == 0 || llg.numLons == 0) return false;
+    const double clampedRowF = std::clamp(rowF, 0.0, static_cast<double>(llg.numLats));
+    const double clampedColF = std::clamp(colF, 0.0, static_cast<double>(llg.numLons));
+    outLatDeg = llg.origin.latDeg - clampedRowF * llg.latSpacingDeg;
+    outLonDeg = llg.origin.lonDeg + clampedColF * llg.lonSpacingDeg;
     if (outEcef) {
       const double htKm = flatProjection ? 0.55 : std::max(0.55, llg.origin.heightKm + 0.55);
       *outEcef = latLonHeightToECEF(outLatDeg, outLonDeg, htKm);

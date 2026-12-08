@@ -69,9 +69,16 @@ bool computePaneCursor3D(const wg_Camera& cam, double nx, double ny, double aspe
 bool latLonToProductCell(double latDeg, double lonDeg, const LoadedProduct& prod,
                          size_t& outRow, size_t& outCol);
 
+bool latLonToProductFracCell(double latDeg, double lonDeg, const LoadedProduct& prod,
+                             double& outRowF, double& outColF);
+
 bool productCellToLatLon(const LoadedProduct& prod, size_t row, size_t col,
                          bool flatProjection, double& outLatDeg, double& outLonDeg,
                          Vec3d* outEcef = nullptr);
+
+bool productFracCellToLatLon(const LoadedProduct& prod, double rowF, double colF,
+                             bool flatProjection, double& outLatDeg, double& outLonDeg,
+                             Vec3d* outEcef = nullptr);
 
 Vec3d productSurfaceECEFAtLatLon(const LoadedProduct* prod, double latDeg, double lonDeg,
                                  bool flatProjection);

@@ -568,6 +568,8 @@ void wg_App::drawDockSpaceAndPanes()
       if (!pane.show2DTable) {
         pane.table2D.hasVisibleRange = false;
         pane.table2D.initializedView = false;
+        pane.table2D.dragging = false;
+        pane.table2D.hasSyncedTarget = false;
       }
 
       const ImVec2 tblMin(vpLeftX, winPos.y + topOffset);
@@ -682,10 +684,12 @@ void wg_App::drawDockSpaceAndPanes()
               const double dh = std::max(1.0, static_cast<double>(tableH - th));
               pane.table2D.trackedRow = std::min(hitRow, tRows - 1);
               pane.table2D.trackedCol = std::min(hitCol, tCols - 1);
+              pane.table2D.trackedRowF = static_cast<double>(pane.table2D.trackedRow) + 0.5;
+              pane.table2D.trackedColF = static_cast<double>(pane.table2D.trackedCol) + 0.5;
               pane.table2D.hasTrackedCell = true;
               pane.table2D.initializedView = true;
-              centerTableOnCell(pane.table2D, pane.table2D.trackedRow, pane.table2D.trackedCol,
-                                tRows, tCols, tm, dw, dh);
+              centerTableOnFracCell(pane.table2D, pane.table2D.trackedRowF, pane.table2D.trackedColF,
+                                    tRows, tCols, tm, dw, dh);
             }
           }
         }
@@ -945,33 +949,6 @@ void wg_App::drawDockSpaceAndPanes()
         }
       }
 
-      // Pinned 2D Table location / camera target marker (when Table Tracker overlay is enabled)
-      if (pane.show2DTable && pane.showTableTracker &&
-          pane.table2D.trackMode != TableTrackMode::Mouse) {
-        const bool isCamTrack = (pane.table2D.trackMode == TableTrackMode::Camera);
-        const double targetLat = isCamTrack ? pane.camera.latDeg() : pane.table2D.pinLat;
-        const double targetLon = isCamTrack ? pane.camera.lonDeg() : pane.table2D.pinLon;
-        const Vec3d pinEcef = productSurfaceECEFAtLatLon(tableLoaded, targetLat,
-                                                         targetLon, pane.flatProjection);
-        ImVec2 pPt;
-        if (projectECEFToScreen(pane.camera, aspect, imgPos, imgSize, pinEcef, pPt)) {
-          const unsigned int pinA = static_cast<unsigned int>(
-            std::lround(std::clamp(pane.tableTrackerOpacity, 0.1f, 1.0f) * 255.0f));
-          const ImU32 outlineCol = IM_COL32(0, 0, 0, pinA);
-          const ImU32 pinCol = isCamTrack ? IM_COL32(90, 225, 255, pinA) : IM_COL32(255, 210, 40, pinA);
-          const float r = 7.0f;
-          const float arm = 11.0f;
-          const ImVec2 d0(pPt.x, pPt.y - r), d1(pPt.x + r, pPt.y),
-                       d2(pPt.x, pPt.y + r), d3(pPt.x - r, pPt.y);
-          dl->AddLine(ImVec2(pPt.x - arm, pPt.y), ImVec2(pPt.x + arm, pPt.y), outlineCol, 3.0f);
-          dl->AddLine(ImVec2(pPt.x, pPt.y - arm), ImVec2(pPt.x, pPt.y + arm), outlineCol, 3.0f);
-          dl->AddQuad(d0, d1, d2, d3, outlineCol, 3.0f);
-          dl->AddLine(ImVec2(pPt.x - arm, pPt.y), ImVec2(pPt.x + arm, pPt.y), pinCol, 1.5f);
-          dl->AddLine(ImVec2(pPt.x, pPt.y - arm), ImVec2(pPt.x, pPt.y + arm), pinCol, 1.5f);
-          dl->AddQuad(d0, d1, d2, d3, pinCol, 1.6f);
-        }
-      }
-
       // Marker bullseye & optional SRM / Warning Vector overlay
       if (pane.hasMarker) {
         ImVec2 mPt;
@@ -1036,6 +1013,35 @@ void wg_App::drawDockSpaceAndPanes()
           ? ((splitHover || splitActive) ? IM_COL32(210, 45, 45, 255) : IM_COL32(160, 35, 35, 255))
           : ((splitHover || splitActive) ? IM_COL32(160, 160, 175, 255) : IM_COL32(80, 80, 90, 255));
         dl->AddRectFilled(ImVec2(tblMax.x, tblMin.y), ImVec2(imgPos.x, tblMax.y), sepCol);
+      }
+
+      // Pinned 2D Table location / camera target marker (drawn after 2D Table interaction so it updates same frame)
+      if (pane.show2DTable && pane.showTableTracker &&
+          pane.table2D.trackMode != TableTrackMode::Mouse) {
+        const bool isCamTrack = (pane.table2D.trackMode == TableTrackMode::Camera);
+        const double targetLat = isCamTrack ? pane.camera.latDeg() : pane.table2D.pinLat;
+        const double targetLon = isCamTrack ? pane.camera.lonDeg() : pane.table2D.pinLon;
+        const Vec3d pinEcef = productSurfaceECEFAtLatLon(tableLoaded, targetLat,
+                                                         targetLon, pane.flatProjection);
+        ImVec2 pPt;
+        if (projectECEFToScreen(pane.camera, aspect, imgPos, imgSize, pinEcef, pPt)) {
+          dl->PushClipRect(imgPos, ImVec2(imgPos.x + imgSize.x, imgPos.y + imgSize.y), true);
+          const unsigned int pinA = static_cast<unsigned int>(
+            std::lround(std::clamp(pane.tableTrackerOpacity, 0.1f, 1.0f) * 255.0f));
+          const ImU32 outlineCol = IM_COL32(0, 0, 0, pinA);
+          const ImU32 pinCol = isCamTrack ? IM_COL32(90, 225, 255, pinA) : IM_COL32(255, 210, 40, pinA);
+          const float r = 7.0f;
+          const float arm = 11.0f;
+          const ImVec2 d0(pPt.x, pPt.y - r), d1(pPt.x + r, pPt.y),
+                       d2(pPt.x, pPt.y + r), d3(pPt.x - r, pPt.y);
+          dl->AddLine(ImVec2(pPt.x - arm, pPt.y), ImVec2(pPt.x + arm, pPt.y), outlineCol, 3.0f);
+          dl->AddLine(ImVec2(pPt.x, pPt.y - arm), ImVec2(pPt.x, pPt.y + arm), outlineCol, 3.0f);
+          dl->AddQuad(d0, d1, d2, d3, outlineCol, 3.0f);
+          dl->AddLine(ImVec2(pPt.x - arm, pPt.y), ImVec2(pPt.x + arm, pPt.y), pinCol, 1.5f);
+          dl->AddLine(ImVec2(pPt.x, pPt.y - arm), ImVec2(pPt.x, pPt.y + arm), pinCol, 1.5f);
+          dl->AddQuad(d0, d1, d2, d3, pinCol, 1.6f);
+          dl->PopClipRect();
+        }
       }
 
       if (imgSize.x >= 4.0f && imgSize.y >= 4.0f) {

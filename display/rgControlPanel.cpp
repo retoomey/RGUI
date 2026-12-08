@@ -91,7 +91,7 @@ void drawTableTrackModeControls(DisplayPane& pane, float propAvail, float ctrlW,
   } else if (pane.table2D.trackMode == TableTrackMode::Camera) {
     ImGui::Text("Camera: %.4f, %.4f", pane.camera.latDeg(), pane.camera.lonDeg());
     ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
-    ImGui::TextWrapped("Moves with the map camera as you pan.");
+    ImGui::TextWrapped("Synced with the map camera. Pan the map or drag/scroll the table.");
     ImGui::PopStyleColor();
   } else {
     ImGui::BeginDisabled(!pane.show2DTable);
