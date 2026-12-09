@@ -582,6 +582,7 @@ void wg_App::drawCameraTab(DisplayPane* pane)
 
   bool changed = false;
   bool rotOrTiltChanged = false;
+  bool sliderActive = false;
   if (ImGui::BeginTable("##cam_grid", cols, ImGuiTableFlags_SizingStretchSame)) {
     auto cellItemW = [&]() -> float {
       return std::min(maxSliderW,
@@ -630,6 +631,7 @@ void wg_App::drawCameraTab(DisplayPane* pane)
       htKm = std::clamp(htKm, htMin, htMax);
       changed = true;
     }
+    sliderActive |= ImGui::IsItemActive();
     drawHoverTip("Camera height above Earth (logarithmic scale, km).\nDrag to adjust or Ctrl+Click to type.");
 
     if (cols == 2) {
@@ -647,6 +649,7 @@ void wg_App::drawCameraTab(DisplayPane* pane)
       changed = true;
       rotOrTiltChanged = true;
     }
+    sliderActive |= ImGui::IsItemActive();
     drawHoverTip("Camera azimuth rotation (0 to 360 deg).\nDrag to adjust or Ctrl+Click to type.");
 
     ImGui::TableNextRow();
@@ -659,6 +662,7 @@ void wg_App::drawCameraTab(DisplayPane* pane)
       changed = true;
       rotOrTiltChanged = true;
     }
+    sliderActive |= ImGui::IsItemActive();
     drawHoverTip("Camera tilt from vertical (0 to 87 deg).\nDrag to adjust or Ctrl+Click to type.");
     ImGui::EndTable();
   }
@@ -674,6 +678,11 @@ void wg_App::drawCameraTab(DisplayPane* pane)
       checkAutoExitFlatOnTilt(*pane);
       syncOtherCameras(*pane);
     }
+  }
+  if (sliderActive) {
+    notifyPaneCompassMoving(*pane, true);
+  } else if (changed) {
+    notifyPaneCompassMoving(*pane, false, 0.35f);
   }
 
   auto sameLineIfFits = [&](float nextItemW) {
@@ -1368,6 +1377,7 @@ void wg_App::drawFeaturesHudSubTab(DisplayPane& pane)
     StatusText = 0,
     ColorKey,
     Readout,
+    Compass,
     TitleBar,
     LoopBar
   };
@@ -1381,6 +1391,7 @@ void wg_App::drawFeaturesHudSubTab(DisplayPane& pane)
     { OverlayItemKind::StatusText, "Status Text", pane.showStatusText },
     { OverlayItemKind::ColorKey,   "Color Key",   pane.showColorKey },
     { OverlayItemKind::Readout,    "Readout",     pane.showReadout },
+    { OverlayItemKind::Compass,    "Compass",     pane.showCompass },
     { OverlayItemKind::TitleBar,   "Title Bar",   pane.showTitleBar },
     { OverlayItemKind::LoopBar,    "Loop Bar",    pane.showLoopBar },
   };
@@ -1392,6 +1403,7 @@ void wg_App::drawFeaturesHudSubTab(DisplayPane& pane)
       case OverlayItemKind::StatusText: pane.showStatusText = vis; break;
       case OverlayItemKind::ColorKey:   pane.showColorKey = vis; break;
       case OverlayItemKind::Readout:    setPaneShowReadout(pane, vis); break;
+      case OverlayItemKind::Compass:    pane.showCompass = vis; break;
       case OverlayItemKind::TitleBar:   pane.showTitleBar = vis; break;
       case OverlayItemKind::LoopBar:    pane.showLoopBar = vis; break;
     }
@@ -1537,6 +1549,30 @@ void wg_App::drawFeaturesHudSubTab(DisplayPane& pane)
       }
       ImGui::Spacing();
       drawDisabledWrapped("Configure readout mode, displayed fields, and crosshair styling in Preferences. Shortcut: R.");
+      break;
+    }
+
+    case OverlayItemKind::Compass: {
+      static const char* kCompassModes[] = {
+        "While Moving (wxDisplay)", "Always Visible"
+      };
+      myDisplayPrefs.compassMode = std::clamp(myDisplayPrefs.compassMode, 0, 1);
+      ImGui::SetNextItemWidth(ctrlW);
+      ImGui::Combo("Display Mode##ov_compass_mode", &myDisplayPrefs.compassMode, kCompassModes, 2);
+
+      float scale = std::clamp(myDisplayPrefs.compassScale, 0.5f, 2.5f);
+      ImGui::SetNextItemWidth(ctrlW);
+      if (ImGui::SliderFloat("Compass Scale##ov_compass_scale", &scale, 0.50f, 2.50f, "%.2fx")) {
+        myDisplayPrefs.compassScale = std::clamp(scale, 0.5f, 2.5f);
+      }
+
+      if (ImGui::Button("Reset Defaults##compass")) {
+        const DisplayPrefs defD;
+        myDisplayPrefs.compassMode = defD.compassMode;
+        myDisplayPrefs.compassScale = defD.compassScale;
+      }
+      ImGui::Spacing();
+      drawDisabledWrapped("Draws an Earth-tangent North compass at the center of the viewport (ported from wxDisplay wd_Compass).");
       break;
     }
 

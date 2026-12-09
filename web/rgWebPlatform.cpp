@@ -125,6 +125,8 @@ RgJsonValue prefsToJson(const PrefState& state)
     j.set("vsync", RgJsonValue::boolean(state.display.vsync));
     j.set("showSpaceBackdrop", RgJsonValue::boolean(state.display.showSpaceBackdrop));
     j.set("showSpaceSatellites", RgJsonValue::boolean(state.display.showSpaceSatellites));
+    j.set("compassMode", RgJsonValue::integer(std::clamp(state.display.compassMode, 0, 1)));
+    j.set("compassScale", RgJsonValue::number(std::clamp(state.display.compassScale, 0.5f, 2.5f)));
     root.set("display", std::move(j));
   }
 
@@ -289,6 +291,7 @@ RgJsonValue prefsToJson(const PrefState& state)
       jw.set("showLoopBar", RgJsonValue::boolean(w.showLoopBar));
       jw.set("showReadout", RgJsonValue::boolean(w.showReadout));
       jw.set("showStatusText", RgJsonValue::boolean(w.showStatusText));
+      jw.set("showCompass", RgJsonValue::boolean(w.showCompass));
       jw.set("showLegend", RgJsonValue::boolean(w.showLegend));
       jw.set("showLatLonGrid", RgJsonValue::boolean(w.showLatLonGrid));
       jw.set("selectedOverlayIdx", RgJsonValue::integer(std::max(0, w.selectedOverlayIdx)));
@@ -414,6 +417,9 @@ bool prefsFromJson(const RgJsonValue& root, PrefState& out)
     out.display.bgColorB = static_cast<unsigned char>(std::clamp(j.get("bgColorB").asInt(out.display.bgColorB), 0, 255));
     out.display.showSpaceBackdrop = j.get("showSpaceBackdrop").asBool(out.display.showSpaceBackdrop);
     out.display.showSpaceSatellites = j.get("showSpaceSatellites").asBool(out.display.showSpaceSatellites);
+    out.display.compassMode = std::clamp(j.get("compassMode").asInt(out.display.compassMode), 0, 1);
+    out.display.compassScale = std::clamp(
+      static_cast<float>(j.get("compassScale").asDouble(out.display.compassScale)), 0.5f, 2.5f);
     out.display.showActivePaneBorder = j.get("showActivePaneBorder").asBool(out.display.showActivePaneBorder);
     out.display.activePaneBorderWidth = std::clamp(
       static_cast<float>(j.get("activePaneBorderWidth").asDouble(out.display.activePaneBorderWidth)), 1.0f, 4.0f);
@@ -586,6 +592,7 @@ bool prefsFromJson(const RgJsonValue& root, PrefState& out)
       w.showLoopBar = jw.get("showLoopBar").asBool(w.showLoopBar);
       w.showReadout = jw.get("showReadout").asBool(w.showReadout);
       w.showStatusText = jw.get("showStatusText").asBool(w.showStatusText);
+      w.showCompass = jw.get("showCompass").asBool(w.showCompass);
       w.showLegend = jw.get("showLegend").asBool(w.showLegend);
       w.showLatLonGrid = jw.get("showLatLonGrid").asBool(w.showLatLonGrid);
       w.selectedOverlayIdx = std::max(0, jw.get("selectedOverlayIdx").asInt(w.selectedOverlayIdx));

@@ -626,10 +626,13 @@ void wg_App::drawDockSpaceAndPanes()
                                std::clamp(myDisplayPrefs.zoomWheelSpeed, 0.25f, 3.0f);
           pane.camera.zoomWheel(io.MouseWheel * wScale);
           syncOtherCameras(pane);
+          notifyPaneCompassMoving(pane, false, 0.35f);
         }
 
+        bool cameraDragging = false;
         if (!vsliceHandledDrag && ImGui::IsMouseDragging(ImGuiMouseButton_Left, 0.0f)) {
           anyCameraDrag = true;
+          cameraDragging = true;
           ImVec2 delta = io.MouseDelta;
           if (std::abs(delta.x) > 0.0f || std::abs(delta.y) > 0.0f) {
             if (io.KeyShift) {
@@ -647,6 +650,7 @@ void wg_App::drawDockSpaceAndPanes()
           }
         } else if (ImGui::IsMouseDragging(ImGuiMouseButton_Right, 4.0f)) {
           anyCameraDrag = true;
+          cameraDragging = true;
           if (myRClickPressPaneId == pane.id) {
             myRClickDragged = true;
           }
@@ -658,11 +662,15 @@ void wg_App::drawDockSpaceAndPanes()
           }
         } else if (ImGui::IsMouseDragging(ImGuiMouseButton_Middle, 0.0f)) {
           anyCameraDrag = true;
+          cameraDragging = true;
           ImVec2 delta = io.MouseDelta;
           if (std::abs(delta.y) > 0.0f) {
             pane.camera.zoomDrag(delta.y);
             syncOtherCameras(pane);
           }
+        }
+        if (cameraDragging) {
+          notifyPaneCompassMoving(pane, true);
         }
 
         // Hover readout & live 2D table tracking
@@ -1509,6 +1517,7 @@ void wg_App::drawPaneContextMenu(DisplayPane& pane, size_t paneIdx, int& pending
   ImGui::MenuItem("Loop", nullptr, &pane.looping);
   ImGui::MenuItem("Show Color Key", nullptr, &pane.showColorKey);
   ImGui::MenuItem("Show Title Bar", nullptr, &pane.showTitleBar);
+  ImGui::MenuItem("Show Compass", nullptr, &pane.showCompass);
   bool showRo = pane.showReadout;
   if (ImGui::MenuItem("Show Readout", nullptr, &showRo)) {
     setPaneShowReadout(pane, showRo);

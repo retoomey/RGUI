@@ -212,6 +212,9 @@ struct DisplayPane
   bool showLoopBar = false;
   bool showReadout = true;
   bool showStatusText = true;
+  bool showCompass = true;
+  bool compassMoving = false;
+  float compassHoldSec = 0.0f;
   bool showLegend = false;
   bool showLatLonGrid = false;
   bool flatProjection = false;
@@ -386,6 +389,7 @@ private:
   SliceSupportStatus evaluateProductSliceSupport(const ProductLayer& layer, std::string& outDetail) const;
   void updatePaneSliceVolumeAndBuffers(DisplayPane& pane, double dtSec);
   void syncOtherCameras(const DisplayPane& sourcePane);
+  void notifyPaneCompassMoving(DisplayPane& pane, bool isDrag, float holdSec = 0.35f);
   void setPaneFlatProjection(DisplayPane& pane, bool flat);
   void checkAutoExitFlatOnTilt(DisplayPane& pane);
   void selectCameraBookmark(int idx);

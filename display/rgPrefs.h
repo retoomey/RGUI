@@ -64,6 +64,7 @@ struct PrefWindow
   bool showLoopBar = false;
   bool showReadout = true;
   bool showStatusText = true;
+  bool showCompass = true;
   bool showLegend = false;
   bool showLatLonGrid = false;
   int selectedOverlayIdx = 0;
@@ -158,6 +159,8 @@ struct DisplayPrefs
   bool vsync = true;                  // display/vsync
   bool showSpaceBackdrop = true;      // display/show-space-backdrop
   bool showSpaceSatellites = false;   // display/show-space-satellites
+  int compassMode = 0;                // display/compass-mode (0=While Moving, 1=Always Visible)
+  float compassScale = 1.0f;          // display/compass-scale (0.5..2.5)
 };
 
 struct LegendPrefs

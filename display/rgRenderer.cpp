@@ -1037,6 +1037,7 @@ bool wg_Renderer::init(IDataBackend* backend)
   myNearestClampSampler = sg_make_sampler(&ncsmp);
 
   initSpaceAssets();
+  initCompassAssets();
 
   myInitialized = true;
   return true;
@@ -1060,6 +1061,7 @@ void wg_Renderer::shutdown()
 
   flushRetiredResources();
   destroySpaceAssets();
+  destroyCompassAssets();
   destroyEarth(myFallbackEarth);
   for (auto& kv : myEarthCache) destroyEarth(kv.second);
   myEarthCache.clear();
@@ -2406,6 +2408,11 @@ void wg_Renderer::renderPane(PaneFBO& fbo, const RenderPaneParams& params)
     renderSpaceSatellites(params, vpMat);
   }
 
+  // 6. Center North Compass (Earth-tangent 3D overlay, depth test disabled)
+  if (params.showCompass) {
+    renderCompass(params, vpMat);
+  }
+
   sg_end_pass();
 }
 
@@ -3046,6 +3053,183 @@ void wg_Renderer::renderSpaceSatellites(const RenderPaneParams& params, const Ma
                satFade * pulse, 6.0f + 9.0f * pulse);
     drawBeacon(satPos - wingAxis * (3.55 * scaleKm), 1.0f, 0.25f, 0.20f, satFade * 0.72f, 4.5f);
     drawBeacon(satPos + wingAxis * (3.55 * scaleKm), 0.25f, 1.0f, 0.45f, satFade * 0.72f, 4.5f);
+  }
+}
+
+void wg_Renderer::initCompassAssets()
+{
+  sg_pipeline_desc fpd = {};
+  fpd.shader = myLineShader;
+  fpd.layout.buffers[0].stride = sizeof(VertexPos);
+  fpd.layout.attrs[0].format = SG_VERTEXFORMAT_FLOAT3;
+  fpd.layout.attrs[0].offset = 0;
+  fpd.primitive_type = SG_PRIMITIVETYPE_TRIANGLES;
+  fpd.cull_mode = SG_CULLMODE_NONE;
+  fpd.depth.pixel_format = SG_PIXELFORMAT_DEPTH_STENCIL;
+  fpd.depth.compare = SG_COMPAREFUNC_ALWAYS;
+  fpd.depth.write_enabled = false;
+  fpd.color_count = 1;
+  fpd.colors[0].pixel_format = SG_PIXELFORMAT_RGBA8;
+  fpd.colors[0].blend.enabled = true;
+  fpd.colors[0].blend.src_factor_rgb = SG_BLENDFACTOR_SRC_ALPHA;
+  fpd.colors[0].blend.dst_factor_rgb = SG_BLENDFACTOR_ONE_MINUS_SRC_ALPHA;
+  fpd.colors[0].blend.src_factor_alpha = SG_BLENDFACTOR_ONE;
+  fpd.colors[0].blend.dst_factor_alpha = SG_BLENDFACTOR_ONE_MINUS_SRC_ALPHA;
+  fpd.sample_count = 1;
+  fpd.label = "wg_compass_fill_pip";
+  myCompassFillPip = sg_make_pipeline(&fpd);
+
+  sg_pipeline_desc opd = fpd;
+  opd.primitive_type = SG_PRIMITIVETYPE_LINES;
+  opd.label = "wg_compass_outline_pip";
+  myCompassOutlinePip = sg_make_pipeline(&opd);
+
+  // Exact polygon vertices from wxDisplay wd_Compass.cpp
+  static constexpr VertexPos A[7] = {
+    {   0.0f, 12.0f, 0.0f }, // A0
+    { -10.0f,  5.0f, 0.0f }, // A1
+    {  -3.0f,  5.0f, 0.0f }, // A2
+    {  -3.0f,  2.0f, 0.0f }, // A3
+    {   3.0f,  2.0f, 0.0f }, // A4
+    {   3.0f,  5.0f, 0.0f }, // A5
+    {  10.0f,  5.0f, 0.0f }  // A6
+  };
+  static constexpr VertexPos N[10] = {
+    { -4.0f,   0.0f, 0.0f }, // N0
+    { -9.0f,   0.0f, 0.0f }, // N1
+    { -9.0f, -15.0f, 0.0f }, // N2
+    { -4.0f, -15.0f, 0.0f }, // N3
+    { -4.0f,  -7.0f, 0.0f }, // N4
+    {  4.0f, -15.0f, 0.0f }, // N5
+    {  9.0f, -15.0f, 0.0f }, // N6
+    {  9.0f,   0.0f, 0.0f }, // N7
+    {  4.0f,   0.0f, 0.0f }, // N8
+    {  4.0f,  -8.0f, 0.0f }  // N9
+  };
+
+  static constexpr VertexPos kFillVerts[] = {
+    // Arrow (5 CCW triangles)
+    A[0], A[1], A[2],
+    A[0], A[2], A[5],
+    A[0], A[5], A[6],
+    A[2], A[3], A[4],
+    A[2], A[4], A[5],
+    // Letter 'N' (8 CCW triangles)
+    N[1], N[2], N[3],
+    N[1], N[3], N[4],
+    N[1], N[4], N[0],
+    N[0], N[4], N[5],
+    N[0], N[5], N[9],
+    N[8], N[9], N[7],
+    N[9], N[5], N[7],
+    N[5], N[6], N[7]
+  };
+  static constexpr VertexPos kOutlineVerts[] = {
+    // Arrow boundary (7 segments)
+    A[0], A[1], A[1], A[2], A[2], A[3], A[3], A[4], A[4], A[5], A[5], A[6], A[6], A[0],
+    // Letter 'N' boundary (10 segments)
+    N[0], N[1], N[1], N[2], N[2], N[3], N[3], N[4], N[4], N[5],
+    N[5], N[6], N[6], N[7], N[7], N[8], N[8], N[9], N[9], N[0]
+  };
+
+  sg_buffer_desc fbd = {};
+  fbd.usage.vertex_buffer = true;
+  fbd.data = sg_range{kFillVerts, sizeof(kFillVerts)};
+  fbd.label = "wg_compass_fill_vb";
+  myCompassFillVbuf = sg_make_buffer(&fbd);
+  if (myCompassFillVbuf.id != SG_INVALID_ID) {
+    myCompassFillVertCount = static_cast<int>(sizeof(kFillVerts) / sizeof(kFillVerts[0]));
+  }
+
+  sg_buffer_desc obd = {};
+  obd.usage.vertex_buffer = true;
+  obd.data = sg_range{kOutlineVerts, sizeof(kOutlineVerts)};
+  obd.label = "wg_compass_outline_vb";
+  myCompassOutlineVbuf = sg_make_buffer(&obd);
+  if (myCompassOutlineVbuf.id != SG_INVALID_ID) {
+    myCompassOutlineVertCount = static_cast<int>(sizeof(kOutlineVerts) / sizeof(kOutlineVerts[0]));
+  }
+}
+
+void wg_Renderer::destroyCompassAssets()
+{
+  if (myCompassFillVbuf.id != SG_INVALID_ID) {
+    sg_destroy_buffer(myCompassFillVbuf);
+    myCompassFillVbuf.id = SG_INVALID_ID;
+  }
+  myCompassFillVertCount = 0;
+  if (myCompassOutlineVbuf.id != SG_INVALID_ID) {
+    sg_destroy_buffer(myCompassOutlineVbuf);
+    myCompassOutlineVbuf.id = SG_INVALID_ID;
+  }
+  myCompassOutlineVertCount = 0;
+  if (myCompassFillPip.id != SG_INVALID_ID) {
+    sg_destroy_pipeline(myCompassFillPip);
+    myCompassFillPip.id = SG_INVALID_ID;
+  }
+  if (myCompassOutlinePip.id != SG_INVALID_ID) {
+    sg_destroy_pipeline(myCompassOutlinePip);
+    myCompassOutlinePip.id = SG_INVALID_ID;
+  }
+}
+
+void wg_Renderer::renderCompass(const RenderPaneParams& params, const Mat4d& vpMat)
+{
+  if (!params.camera ||
+      myCompassFillPip.id == SG_INVALID_ID || myCompassOutlinePip.id == SG_INVALID_ID ||
+      myCompassFillVbuf.id == SG_INVALID_ID || myCompassOutlineVbuf.id == SG_INVALID_ID ||
+      myCompassFillVertCount <= 0 || myCompassOutlineVertCount <= 0) {
+    return;
+  }
+
+  Vec3d compassPos = params.camera->refPos();
+  if (compassPos.norm() < 5.0) {
+    compassPos = params.camera->eyePos().unit() * earthRadiusKm();
+  }
+
+  const Vec3d OC = compassPos.unit();
+  const Vec3d oxRaw = Vec3d(0.0, 0.0, 1.0).cross(OC);
+  const Vec3d ox = (oxRaw.norm2() > 1e-12) ? oxRaw.unit() : Vec3d(1.0, 0.0, 0.0);
+  const Vec3d oy = OC.cross(ox).unit();
+
+  const double d = (compassPos - params.camera->eyePos()).norm();
+  const double fovRad = degToRad(params.camera->fovDeg());
+  const double kmPerPx = (2.0 * d * std::tan(fovRad * 0.5)) /
+                         std::max(static_cast<double>(params.height), 1.0);
+  const double scale = kmPerPx * std::clamp(static_cast<double>(params.compassScale), 0.5, 2.5);
+  if (scale <= 1e-9 || !std::isfinite(scale)) return;
+
+  Mat4d modelMat = Mat4d::identity();
+  modelMat.m[0] = ox.x * scale;  modelMat.m[1] = ox.y * scale;  modelMat.m[2]  = ox.z * scale;
+  modelMat.m[4] = oy.x * scale;  modelMat.m[5] = oy.y * scale;  modelMat.m[6]  = oy.z * scale;
+  modelMat.m[8] = OC.x * scale;  modelMat.m[9] = OC.y * scale;  modelMat.m[10] = OC.z * scale;
+  modelMat.m[12] = compassPos.x; modelMat.m[13] = compassPos.y; modelMat.m[14] = compassPos.z;
+
+  // Multiply in double precision before converting to float32 to avoid jitter near Earth surface
+  const Mat4f mvp = vpMat.multiply(modelMat).toFloat();
+  VsParams compassVs;
+  std::memcpy(compassVs.u_mvp, mvp.m, sizeof(compassVs.u_mvp));
+
+  {
+    sg_apply_pipeline(myCompassFillPip);
+    sg_bindings bind = {};
+    bind.vertex_buffers[0] = myCompassFillVbuf;
+    sg_apply_bindings(&bind);
+    sg_apply_uniforms(0, sg_range{&compassVs, sizeof(compassVs)});
+    const FsTintParams white = {{ 1.0f, 1.0f, 1.0f, 1.0f }};
+    sg_apply_uniforms(1, sg_range{&white, sizeof(white)});
+    sg_draw(0, myCompassFillVertCount, 1);
+  }
+
+  {
+    sg_apply_pipeline(myCompassOutlinePip);
+    sg_bindings bind = {};
+    bind.vertex_buffers[0] = myCompassOutlineVbuf;
+    sg_apply_bindings(&bind);
+    sg_apply_uniforms(0, sg_range{&compassVs, sizeof(compassVs)});
+    const FsTintParams black = {{ 0.0f, 0.0f, 0.0f, 1.0f }};
+    sg_apply_uniforms(1, sg_range{&black, sizeof(black)});
+    sg_draw(0, myCompassOutlineVertCount, 1);
   }
 }
 

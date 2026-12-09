@@ -560,6 +560,12 @@ bool wg_Prefs::load(const std::string& customPath, PrefState& outState)
           readBoolValueChild(dispNode, "vsync", outState.display.vsync);
           readBoolValueChild(dispNode, "show-space-backdrop", outState.display.showSpaceBackdrop);
           readBoolValueChild(dispNode, "show-space-satellites", outState.display.showSpaceSatellites);
+          if (readIntValueChild(dispNode, "compass-mode", iv)) {
+            outState.display.compassMode = std::clamp(iv, 0, 1);
+          }
+          if (readFloatValueChild(dispNode, "compass-scale", fv)) {
+            outState.display.compassScale = std::clamp(fv, 0.5f, 2.5f);
+          }
 
           for (const auto& dSub : dispNode) {
             if (dSub.first == "legends") {
@@ -906,6 +912,7 @@ bool wg_Prefs::load(const std::string& customPath, PrefState& outState)
             readAttrBool(w, "loopbar", pw.showLoopBar);
             readAttrBool(w, "readout", pw.showReadout);
             readAttrBool(w, "statustext", pw.showStatusText);
+            readAttrBool(w, "compass", pw.showCompass);
             readAttrBool(w, "legend", pw.showLegend);
             readAttrBool(w, "llggrid", pw.showLatLonGrid);
             int ovIdx = pw.selectedOverlayIdx;
@@ -1058,6 +1065,7 @@ bool wg_Prefs::save(const PrefState& state)
     we.put("<xmlattr>.name", w.name);
     we.put("<xmlattr>.readout", w.showReadout ? 1 : 0);
     we.put("<xmlattr>.statustext", w.showStatusText ? 1 : 0);
+    we.put("<xmlattr>.compass", w.showCompass ? 1 : 0);
     we.put("<xmlattr>.legend", w.showLegend ? 1 : 0);
     we.put("<xmlattr>.llggrid", w.showLatLonGrid ? 1 : 0);
     we.put("<xmlattr>.selected_overlay", std::max(0, w.selectedOverlayIdx));
@@ -1220,6 +1228,8 @@ bool wg_Prefs::save(const PrefState& state)
                  state.display.bgColorR, state.display.bgColorG, state.display.bgColorB, 255);
   setOptionBool(optionsElem, {"display", "show-space-backdrop"}, state.display.showSpaceBackdrop);
   setOptionBool(optionsElem, {"display", "show-space-satellites"}, state.display.showSpaceSatellites);
+  setOptionInt(optionsElem, {"display", "compass-mode"}, std::clamp(state.display.compassMode, 0, 1));
+  setOptionFloat(optionsElem, {"display", "compass-scale"}, std::clamp(state.display.compassScale, 0.5f, 2.5f));
   setOptionBool(optionsElem, {"display", "show-active-pane-border"}, state.display.showActivePaneBorder);
   setOptionFloat(optionsElem, {"display", "active-pane-border-width"}, std::clamp(state.display.activePaneBorderWidth, 1.0f, 4.0f));
   setOptionColor(optionsElem, {"display", "active-pane-border-color"},

@@ -739,6 +739,31 @@ void wg_App::syncOtherCameras(const DisplayPane& sourcePane)
   }
 }
 
+void wg_App::notifyPaneCompassMoving(DisplayPane& pane, bool isDrag, float holdSec)
+{
+  auto markPane = [&](DisplayPane& target) {
+    if (isDrag) {
+      target.compassMoving = true;
+    } else {
+      target.compassHoldSec = std::max(target.compassHoldSec, holdSec);
+    }
+  };
+
+  markPane(pane);
+
+  const int groupMode = (pane.syncGroup >= 0 && pane.syncGroup < kNumSyncGroups)
+                          ? mySyncGroups[pane.syncGroup].howToSyncCamera
+                          : 0;
+  if (groupMode == static_cast<int>(CameraSyncMode::None)) return;
+
+  for (auto& p : myPanes) {
+    if (p.id == pane.id) continue;
+    if (pane.syncGroup >= 0 && p.syncGroup == pane.syncGroup) {
+      markPane(p);
+    }
+  }
+}
+
 void wg_App::setPaneFlatProjection(DisplayPane& pane, bool flat)
 {
   pane.flatProjection = flat;

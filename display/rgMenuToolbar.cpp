@@ -197,6 +197,10 @@ void wg_App::drawMainMenuBar()
     if (ImGui::MenuItem("Loop Bar", nullptr, &showLb, pane != nullptr) && pane) {
       pane->showLoopBar = showLb;
     }
+    bool showCmp = pane ? pane->showCompass : false;
+    if (ImGui::MenuItem("Compass", nullptr, &showCmp, pane != nullptr) && pane) {
+      pane->showCompass = showCmp;
+    }
     if (ImGui::BeginMenu("Readout")) {
       const bool showRo = pane ? pane->showReadout : false;
       if (ImGui::MenuItem("Show Readout", "R", showRo, pane != nullptr) && pane) {
@@ -277,10 +281,12 @@ void wg_App::drawMainMenuBar()
     if (ImGui::MenuItem("Zoom In", "KP_+") && pane) {
       pane->camera.zoomWheel(1.0);
       syncOtherCameras(*pane);
+      notifyPaneCompassMoving(*pane, false, 0.35f);
     }
     if (ImGui::MenuItem("Zoom Out", "KP_-") && pane) {
       pane->camera.zoomWheel(-1.0);
       syncOtherCameras(*pane);
+      notifyPaneCompassMoving(*pane, false, 0.35f);
     }
     if (ImGui::MenuItem("Center on Active Product") && pane &&
         pane->selectedProductIdx >= 0 &&

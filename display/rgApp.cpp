@@ -556,6 +556,7 @@ void wg_App::loadFromPrefs()
     pane.showLoopBar = pw.showLoopBar;
     pane.showReadout = pw.showReadout;
     pane.showStatusText = pw.showStatusText;
+    pane.showCompass = pw.showCompass;
     pane.showLegend = pw.showLegend;
     pane.showLatLonGrid = pw.showLatLonGrid;
     pane.slice.showVerticalSlice = pw.showVerticalSlice;
@@ -798,6 +799,7 @@ PrefState wg_App::buildPrefState() const
     pw.showLoopBar = pane.showLoopBar;
     pw.showReadout = pane.showReadout;
     pw.showStatusText = pane.showStatusText;
+    pw.showCompass = pane.showCompass;
     pw.showLegend = pane.showLegend;
     pw.showLatLonGrid = pane.showLatLonGrid;
     pw.selectedOverlayIdx = pane.selectedOverlayIdx;
@@ -1304,6 +1306,7 @@ void wg_App::addNewPane(bool copyFromPrimary)
     pane.showLoopBar = src->showLoopBar;
     pane.showReadout = src->showReadout;
     pane.showStatusText = src->showStatusText;
+    pane.showCompass = src->showCompass;
     pane.showLegend = src->showLegend;
     pane.showLatLonGrid = src->showLatLonGrid;
     pane.flatProjection = src->flatProjection;
@@ -1800,9 +1803,11 @@ void wg_App::handleSDLEvent(const SDL_Event& ev)
   } else if (key == SDLK_KP_PLUS) {
     pane->camera.zoomWheel(1.0);
     syncOtherCameras(*pane);
+    notifyPaneCompassMoving(*pane, false, 0.35f);
   } else if (key == SDLK_KP_MINUS) {
     pane->camera.zoomWheel(-1.0);
     syncOtherCameras(*pane);
+    notifyPaneCompassMoving(*pane, false, 0.35f);
   }
 }
 
@@ -1845,6 +1850,14 @@ void wg_App::update(double dtSec, double rawDtSec)
     &wg_App::handleShapefileLoaded,
     &wg_App::handleShapefileLabelsLoaded);
   myBackend.poll(router);
+
+  // Reset per-frame drag movement flag & decay transient wheel/key hold timer before renderUI()
+  for (auto& pane : myPanes) {
+    pane.compassMoving = false;
+    if (pane.compassHoldSec > 0.0f) {
+      pane.compassHoldSec = std::max(0.0f, pane.compassHoldSec - static_cast<float>(dtSec));
+    }
+  }
 
   // Loop playback honoring LoopPrefs (numberOfFrames, minPerFrame, millisecPerFrame, first/end dwell, rock mode)
   for (auto& pane : myPanes) {
@@ -1945,6 +1958,9 @@ void wg_App::renderOffscreenPanes()
     rp.flatProjection = pane.flatProjection;
     rp.showSpaceBackdrop = myDisplayPrefs.showSpaceBackdrop;
     rp.showSpaceSatellites = myDisplayPrefs.showSpaceSatellites;
+    rp.showCompass = pane.showCompass &&
+      (myDisplayPrefs.compassMode == 1 || pane.compassMoving || pane.compassHoldSec > 0.0f);
+    rp.compassScale = std::clamp(myDisplayPrefs.compassScale, 0.5f, 2.5f);
     rp.depthIntersect3D = !pane.flatProjection && pane.slice.vsliceDepthIntersect;
     rp.earthBrightness = std::clamp(myDisplayPrefs.earthBrightness, 0.15f, 1.0f);
     rp.bgColor[0] = myDisplayPrefs.bgColorR / 255.0f;

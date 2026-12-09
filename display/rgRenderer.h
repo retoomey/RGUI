@@ -106,6 +106,8 @@ struct RenderPaneParams
   bool flatProjection = false;
   bool showSpaceBackdrop = true;
   bool showSpaceSatellites = false;
+  bool showCompass = false;
+  float compassScale = 1.0f;
   bool depthIntersect3D = true;
   float earthBrightness = 1.0f;
   float bgColor[3] = { 0.0f, 0.0f, 0.0f };
@@ -280,6 +282,9 @@ private:
   void renderSpaceStars(const RenderPaneParams& params, double aspect);
   void renderSpaceAtmosphere(const RenderPaneParams& params, const Mat4f& mvp);
   void renderSpaceSatellites(const RenderPaneParams& params, const Mat4d& vpMat);
+  void initCompassAssets();
+  void destroyCompassAssets();
+  void renderCompass(const RenderPaneParams& params, const Mat4d& vpMat);
 
   IDataBackend* myBackend = nullptr;
   bool myInitialized = false;
@@ -323,6 +328,14 @@ private:
   int mySatVertCount = 0;
   sg_buffer myOrbitVbuf = {0};
   int myOrbitVertCount = 0;
+
+  // Earth-tangent North Compass overlay
+  sg_pipeline myCompassFillPip = {0};
+  sg_pipeline myCompassOutlinePip = {0};
+  sg_buffer myCompassFillVbuf = {0};
+  int myCompassFillVertCount = 0;
+  sg_buffer myCompassOutlineVbuf = {0};
+  int myCompassOutlineVertCount = 0;
 
   static constexpr size_t kMaxOverlayVerts = 8192;
   static constexpr size_t kMaxProductCacheEntries = 64;
