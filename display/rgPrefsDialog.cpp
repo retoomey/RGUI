@@ -50,18 +50,18 @@ constexpr std::array<PrefPageDesc, 11> kPrefPages = {{
     "toolbar status text pattern icons buttons format token simtime utc"
   },
   {
-    wg_PrefsDialog::PageId::CursorReadout,
+    wg_PrefsDialog::PageId::Readout,
     "READOUT & STATUS",
-    "Cursor Readout",
-    "Cursor Readout & Crosshair",
-    "cursor readout mode single multi pig lat lon azimuth range height msl radar arl crosshair size color tooltip opacity"
+    "Readout",
+    "Readout & Crosshair",
+    "readout cursor mode single multi pig lat lon azimuth range height msl radar arl crosshair size color tooltip box opacity"
   },
   {
     wg_PrefsDialog::PageId::StatusText,
     "READOUT & STATUS",
     "Status Text",
     "Status Text",
-    "status text caption window snapshot pattern format token simtime utc vcp"
+    "status text caption window snapshot pattern format token simtime utc vcp box opacity"
   },
   {
     wg_PrefsDialog::PageId::WindowsNav,
@@ -640,12 +640,12 @@ void wg_PrefsDialog::drawActivePage(PrefsDialogContext& ctx, bool filterMatchesL
 
       ImGui::Spacing();
       ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
-      ImGui::TextWrapped("Note: Polar Legend, Grid Legend, and Color Key settings are in Control Panel -> Features -> HUD; Base Map / Earth appearance is in Control Panel -> Features -> Maps.");
+      ImGui::TextWrapped("Note: Color Key, Status Text, and Readout settings are in Control Panel -> Features -> HUD; Polar Legend, Grid Legend, and Base Map / Earth appearance are in Control Panel -> Features -> Maps/Overlays.");
       ImGui::PopStyleColor();
       break;
     }
 
-    case PageId::CursorReadout: {
+    case PageId::Readout: {
       drawSectionHeader("Cursor Data Mode");
       if (ImGui::RadioButton("Show selected source/product only (single)", ctx.readout.displayMode == 0)) {
         ctx.readout.displayMode = 0;
@@ -665,6 +665,13 @@ void wg_PrefsDialog::drawActivePage(PrefsDialogContext& ctx, bool filterMatchesL
       ImGui::Checkbox("Height above Radar", &ctx.readout.showHtRadar);
 
       drawSectionHeader("Crosshair & Tooltip Appearance");
+      static const char* kReadoutPlacements[] = {
+        "Follow Cursor", "Top-Left", "Top-Right", "Bottom-Left", "Bottom-Right"
+      };
+      ctx.readout.placement = std::clamp(ctx.readout.placement, 0, 4);
+      ImGui::SetNextItemWidth(std::min(220.0f * uiScale, colAvail * 0.50f));
+      ImGui::Combo("Placement", &ctx.readout.placement, kReadoutPlacements, 5);
+
       ImGui::Checkbox("Show Readout Crosshair", &ctx.readout.showCrosshair);
       ImGui::BeginDisabled(!ctx.readout.showCrosshair);
       ImGui::SetNextItemWidth(150.0f * uiScale);
@@ -674,10 +681,13 @@ void wg_PrefsDialog::drawActivePage(PrefsDialogContext& ctx, bool filterMatchesL
                    ctx.readout.crosshairR, ctx.readout.crosshairG, ctx.readout.crosshairB);
       ImGui::EndDisabled();
 
-      float boxPct = std::clamp(ctx.readout.boxBgOpacity, 0.20f, 1.0f) * 100.0f;
+      float bgOp = std::clamp(ctx.readout.boxBgOpacity, 0.20f, 1.0f);
       ImGui::SetNextItemWidth(std::min(220.0f * uiScale, colAvail * 0.50f));
-      if (ImGui::SliderFloat("Readout Box Background Opacity", &boxPct, 20.0f, 100.0f, "%.0f%%")) {
-        ctx.readout.boxBgOpacity = std::clamp(boxPct / 100.0f, 0.20f, 1.0f);
+      if (ImGui::SliderFloat("Box Opacity##prefs_ro_op", &bgOp, 0.20f, 1.0f, "%.2f")) {
+        ctx.readout.boxBgOpacity = std::clamp(bgOp, 0.20f, 1.0f);
+      }
+      if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("Shared background box opacity for Readout and Status Text.");
       }
       break;
     }
@@ -698,6 +708,15 @@ void wg_PrefsDialog::drawActivePage(PrefsDialogContext& ctx, bool filterMatchesL
       ImGui::SetNextItemWidth(std::min(340.0f * uiScale, colAvail * 0.72f));
       inputTextString("Snapshot Pattern", ctx.statusText.snapshotPattern, 256);
       ImGui::EndDisabled();
+
+      float bgOp = std::clamp(ctx.readout.boxBgOpacity, 0.20f, 1.0f);
+      ImGui::SetNextItemWidth(std::min(220.0f * uiScale, colAvail * 0.50f));
+      if (ImGui::SliderFloat("Box Opacity##prefs_st_op", &bgOp, 0.20f, 1.0f, "%.2f")) {
+        ctx.readout.boxBgOpacity = std::clamp(bgOp, 0.20f, 1.0f);
+      }
+      if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("Shared background box opacity for Readout and Status Text.");
+      }
 
       drawFormatTokenHelp(uiScale, false);
       break;
@@ -728,7 +747,7 @@ void wg_PrefsDialog::drawActivePage(PrefsDialogContext& ctx, bool filterMatchesL
       }
       ImGui::Checkbox("Show Earth Basemap by Default", &ctx.display.defaultShowEarth);
       ImGui::Checkbox("Show ColorKey Bar by Default", &ctx.display.defaultShowColorKey);
-      ImGui::Checkbox("Show Cursor Readout by Default", &ctx.display.defaultShowReadout);
+      ImGui::Checkbox("Show Readout by Default", &ctx.display.defaultShowReadout);
       ImGui::Checkbox("Enable Auto-Update by Default", &ctx.display.defaultAutoUpdate);
 
       drawSectionHeader("Default Home View");
@@ -1031,7 +1050,7 @@ void wg_PrefsDialog::resetCurrentPageDefaults(PrefsDialogContext& ctx)
       ctx.display.activePaneBorderWidth = defD.activePaneBorderWidth;
       break;
     }
-    case PageId::CursorReadout: {
+    case PageId::Readout: {
       const bool prevUnits = ctx.readout.englishUnits;
       ctx.readout = ReadoutPrefs{};
       ctx.readout.englishUnits = prevUnits;
@@ -1043,6 +1062,7 @@ void wg_PrefsDialog::resetCurrentPageDefaults(PrefsDialogContext& ctx)
       ctx.statusText.windowPattern = defS.windowPattern;
       ctx.statusText.overrideSnapshot = defS.overrideSnapshot;
       ctx.statusText.snapshotPattern = defS.snapshotPattern;
+      ctx.readout.boxBgOpacity = ReadoutPrefs{}.boxBgOpacity;
       break;
     }
     case PageId::Toolbar:

@@ -23,6 +23,9 @@ void wg_App::drawMainMenuBar()
 
   if (ImGui::BeginMenu("File")) {
     if (ImGui::MenuItem("Save Settings", "Ctrl+S")) savePrefs();
+    if (ImGui::MenuItem("Preferences...", "Ctrl+,")) {
+      myPrefsDialog.open();
+    }
     if (!myPlatform.isWebPlatform()) {
       ImGui::Separator();
       if (ImGui::MenuItem("Quit without Saving", "Ctrl+Q")) myShouldQuit = true;
@@ -83,25 +86,193 @@ void wg_App::drawMainMenuBar()
     ImGui::EndMenu();
   }
 
-  if (ImGui::BeginMenu("Navigate")) {
-    if (ImGui::MenuItem("Previous Time", "[") && pane) stepSelectedLayerTime(*pane, -1);
-    if (ImGui::MenuItem("Next Time", "]") && pane) stepSelectedLayerTime(*pane, 1);
-    if (ImGui::MenuItem("Latest Time") && pane) stepSelectedLayerTime(*pane, 999);
-    ImGui::Separator();
-    if (ImGui::MenuItem("Higher Elevation", "=") && pane) stepSelectedLayerSubtype(*pane, 1);
-    if (ImGui::MenuItem("Lower Elevation", "'") && pane) stepSelectedLayerSubtype(*pane, -1);
-    if (ImGui::MenuItem("Lowest Elevation") && pane) stepSelectedLayerSubtype(*pane, -999);
-    ImGui::Separator();
-    bool looping = pane ? pane->looping : false;
-    if (ImGui::MenuItem("Play / Pause Loop", "Space", looping) && pane) {
-      pane->looping = !pane->looping;
+  if (ImGui::BeginMenu("Products")) {
+    const ProductLayer* selLayer = nullptr;
+    if (pane && pane->selectedProductIdx >= 0 &&
+        pane->selectedProductIdx < static_cast<int>(pane->products.size())) {
+      selLayer = &pane->products[pane->selectedProductIdx];
+    }
+    for (const auto& src : myData.sources()) {
+      if (ImGui::BeginMenu(src.name.c_str())) {
+        for (const auto& pkv : src.products) {
+          if (myData.isProductHidden(pkv.first)) continue;
+          const bool isSelected = (selLayer != nullptr &&
+                                   selLayer->sourceName == src.name &&
+                                   selLayer->productName == pkv.first);
+          if (ImGui::MenuItem(pkv.first.c_str(), nullptr, isSelected, pane != nullptr) && pane) {
+            if (!isSelected) {
+              int existingIdx = -1;
+              for (size_t pi = 0; pi < pane->products.size(); ++pi) {
+                if (pane->products[pi].sourceName == src.name &&
+                    pane->products[pi].productName == pkv.first) {
+                  existingIdx = static_cast<int>(pi);
+                  break;
+                }
+              }
+              if (existingIdx >= 0) {
+                pane->products[existingIdx].visible = true;
+                selectProductInPane(*pane, existingIdx);
+              } else {
+                addProductToPane(*pane, src.name, pkv.first, pkv.second.latestSubtype);
+              }
+            }
+          }
+        }
+        ImGui::EndMenu();
+      }
+    }
+    if (myData.sources().empty()) {
+      ImGui::TextDisabled("No data sources loaded");
     }
     ImGui::EndMenu();
   }
 
+  if (ImGui::BeginMenu("Navigate")) {
+    const bool hasSelProd = (pane && pane->selectedProductIdx >= 0 &&
+                             pane->selectedProductIdx < static_cast<int>(pane->products.size()));
+    if (ImGui::MenuItem("Previous Time", "[", false, hasSelProd) && pane) stepSelectedLayerTime(*pane, -1);
+    if (ImGui::MenuItem("Next Time", "]", false, hasSelProd) && pane) stepSelectedLayerTime(*pane, 1);
+    if (ImGui::MenuItem("Latest Time", nullptr, false, hasSelProd) && pane) stepSelectedLayerTime(*pane, 999);
+    ImGui::Separator();
+    if (ImGui::MenuItem("Higher Elevation", "=", false, hasSelProd) && pane) stepSelectedLayerSubtype(*pane, 1);
+    if (ImGui::MenuItem("Lower Elevation", "'", false, hasSelProd) && pane) stepSelectedLayerSubtype(*pane, -1);
+    if (ImGui::MenuItem("Lowest Elevation", nullptr, false, hasSelProd) && pane) stepSelectedLayerSubtype(*pane, -999);
+    ImGui::Separator();
+    const bool looping = pane ? pane->looping : false;
+    if (ImGui::MenuItem("Play / Pause Loop", "Space", looping, pane != nullptr) && pane) {
+      pane->looping = !pane->looping;
+    }
+    bool autoUpd = pane ? pane->autoUpdate : false;
+    if (ImGui::MenuItem("Auto-Update", nullptr, &autoUpd, pane != nullptr) && pane) {
+      pane->autoUpdate = autoUpd;
+    }
+    ImGui::EndMenu();
+  }
+
+  if (ImGui::BeginMenu("Features")) {
+    auto drawMenuSection = [](const char* title) {
+      ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+      ImGui::PushStyleVar(ImGuiStyleVar_SeparatorTextPadding, ImVec2(8.0f, 2.0f));
+      ImGui::SeparatorText(title);
+      ImGui::PopStyleVar();
+      ImGui::PopStyleColor();
+    };
+
+    drawMenuSection("Tools");
+    bool showTable = pane ? pane->show2DTable : false;
+    if (ImGui::MenuItem("2D Table", nullptr, &showTable, pane != nullptr) && pane) {
+      pane->show2DTable = showTable;
+    }
+    bool showVS = pane ? pane->slice.isVSliceActive() : false;
+    if (ImGui::MenuItem("Vertical Slice", nullptr, &showVS, pane != nullptr) && pane) {
+      setPaneShowVerticalSlice(*pane, showVS);
+    }
+    bool showCap = pane ? pane->slice.isCappiActive() : false;
+    if (ImGui::MenuItem("3D CAPPI", nullptr, &showCap, pane != nullptr) && pane) {
+      setPaneShowCappiView(*pane, showCap);
+    }
+    bool showPpi = pane ? pane->slice.showPpiView : false;
+    if (ImGui::MenuItem("PPI View", nullptr, &showPpi, pane != nullptr) && pane) {
+      pane->slice.showPpiView = showPpi;
+    }
+    bool showVolDbg = pane ? pane->slice.showVolumeDebug : false;
+    if (ImGui::MenuItem("Volume Debug", nullptr, &showVolDbg, pane != nullptr) && pane) {
+      pane->slice.showVolumeDebug = showVolDbg;
+    }
+
+    drawMenuSection("HUD");
+    bool showStat = pane ? pane->showStatusText : false;
+    if (ImGui::MenuItem("Status Text", nullptr, &showStat, pane != nullptr) && pane) {
+      pane->showStatusText = showStat;
+    }
+    bool showCk = pane ? pane->showColorKey : false;
+    if (ImGui::MenuItem("Color Key", nullptr, &showCk, pane != nullptr) && pane) {
+      pane->showColorKey = showCk;
+    }
+    bool showTb = pane ? pane->showTitleBar : false;
+    if (ImGui::MenuItem("Title Bar", nullptr, &showTb, pane != nullptr) && pane) {
+      pane->showTitleBar = showTb;
+    }
+    bool showLb = pane ? pane->showLoopBar : false;
+    if (ImGui::MenuItem("Loop Bar", nullptr, &showLb, pane != nullptr) && pane) {
+      pane->showLoopBar = showLb;
+    }
+    if (ImGui::BeginMenu("Readout")) {
+      const bool showRo = pane ? pane->showReadout : false;
+      if (ImGui::MenuItem("Show Readout", "R", showRo, pane != nullptr) && pane) {
+        setPaneShowReadout(*pane, !pane->showReadout);
+      }
+
+      drawMenuSection("Fields");
+      ImGui::MenuItem("Latitude / Longitude", nullptr, &myReadoutPrefs.showLatLon);
+      ImGui::MenuItem("Azimuth / Range", nullptr, &myReadoutPrefs.showAzRan);
+      ImGui::MenuItem("Height above MSL", nullptr, &myReadoutPrefs.showHtSurface);
+      ImGui::MenuItem("Height above Radar", nullptr, &myReadoutPrefs.showHtRadar);
+      ImGui::MenuItem("Crosshair", nullptr, &myReadoutPrefs.showCrosshair);
+
+      drawMenuSection("Units");
+      if (ImGui::MenuItem("English (Kft / nmi)", nullptr, myReadoutPrefs.englishUnits)) {
+        myReadoutPrefs.englishUnits = true;
+      }
+      if (ImGui::MenuItem("Metric (km)", nullptr, !myReadoutPrefs.englishUnits)) {
+        myReadoutPrefs.englishUnits = false;
+      }
+
+      ImGui::Separator();
+      if (ImGui::BeginMenu("Cursor Data Mode")) {
+        if (ImGui::MenuItem("Selected Source / Product Only", nullptr, myReadoutPrefs.displayMode == 0)) {
+          myReadoutPrefs.displayMode = 0;
+        }
+        if (ImGui::MenuItem("Selected Source All Products", nullptr, myReadoutPrefs.displayMode == 1)) {
+          myReadoutPrefs.displayMode = 1;
+        }
+        if (ImGui::MenuItem("All Sources & Products", nullptr, myReadoutPrefs.displayMode == 2)) {
+          myReadoutPrefs.displayMode = 2;
+        }
+        ImGui::EndMenu();
+      }
+      if (ImGui::BeginMenu("Placement")) {
+        static const char* kPlacements[] = {
+          "Follow Cursor", "Top-Left", "Top-Right", "Bottom-Left", "Bottom-Right"
+        };
+        const int curPlacement = std::clamp(myReadoutPrefs.placement, 0, 4);
+        for (int pIdx = 0; pIdx < 5; ++pIdx) {
+          if (ImGui::MenuItem(kPlacements[pIdx], nullptr, curPlacement == pIdx)) {
+            myReadoutPrefs.placement = pIdx;
+          }
+        }
+        ImGui::EndMenu();
+      }
+
+      ImGui::Separator();
+      if (ImGui::MenuItem("Readout Preferences...")) {
+        myPrefsDialog.open(wg_PrefsDialog::PageId::Readout);
+      }
+      ImGui::EndMenu();
+    }
+
+    drawMenuSection("Maps/Overlays");
+    if (ImGui::MenuItem("Add Map...")) myShowAddMapModal = true;
+    if (pane) {
+      ImGui::MenuItem("Polar Legend", nullptr, &pane->showLegend);
+      ImGui::MenuItem("Grid Legend", nullptr, &pane->showLatLonGrid);
+      for (size_t i = 0; i < pane->overlays.size(); ++i) {
+        auto& ov = pane->overlays[i];
+        if (ov.kind != MapLayerKind::Shapefile) continue;
+        std::string lbl = (ov.shapefile.name.empty() ? std::string("Map") : ov.shapefile.name) +
+                          "##menu_ov_shp_" + std::to_string(i);
+        ImGui::MenuItem(lbl.c_str(), nullptr, &ov.shapefile.visible);
+      }
+      ImGui::MenuItem("Base Map", nullptr, &pane->baseMap.visible);
+    }
+
+    ImGui::EndMenu();
+  }
+
   if (ImGui::BeginMenu("Camera")) {
-    if (ImGui::MenuItem("Plan View", "KP_5") && pane) {
-      setPaneFlatProjection(*pane, true);
+    bool flat = pane ? pane->flatProjection : false;
+    if (ImGui::MenuItem("Plan View (Flat 2D)", "KP_5", &flat, pane != nullptr) && pane) {
+      setPaneFlatProjection(*pane, flat);
     }
     if (ImGui::MenuItem("Zoom In", "KP_+") && pane) {
       pane->camera.zoomWheel(1.0);
@@ -118,9 +289,9 @@ void wg_App::drawMainMenuBar()
       syncOtherCameras(*pane);
     }
     ImGui::Separator();
-    if (ImGui::BeginMenu("Saved Views", pane != nullptr)) {
+    if (ImGui::BeginMenu("Saved Waypoints", pane != nullptr)) {
       if (myCameraBookmarks.empty()) {
-        ImGui::MenuItem("No Saved Views", nullptr, false, false);
+        ImGui::MenuItem("No Saved Waypoints", nullptr, false, false);
       } else {
         for (size_t i = 0; i < myCameraBookmarks.size(); ++i) {
           const auto& bm = myCameraBookmarks[i];
@@ -141,99 +312,8 @@ void wg_App::drawMainMenuBar()
     ImGui::EndMenu();
   }
 
-  if (ImGui::BeginMenu("Options")) {
-    if (pane) {
-      bool flat = pane->flatProjection;
-      if (ImGui::MenuItem("Flat Earth Projection", nullptr, &flat)) {
-        setPaneFlatProjection(*pane, flat);
-      }
-      ImGui::MenuItem("Show ColorKey", nullptr, &pane->showColorKey);
-      ImGui::MenuItem("Auto-Update", nullptr, &pane->autoUpdate);
-      ImGui::MenuItem("Show 2D Table View", nullptr, &pane->show2DTable);
-      bool showVS = pane->slice.isVSliceActive();
-      if (ImGui::MenuItem("Show Vertical Slice", nullptr, &showVS)) {
-        setPaneShowVerticalSlice(*pane, showVS);
-      }
-      bool showCap = pane->slice.isCappiActive();
-      if (ImGui::MenuItem("Show 3D CAPPI View", nullptr, &showCap)) {
-        setPaneShowCappiView(*pane, showCap);
-      }
-      ImGui::MenuItem("Show PPI View", nullptr, &pane->slice.showPpiView);
-      ImGui::MenuItem("Show Title Bar", nullptr, &pane->showTitleBar);
-      ImGui::MenuItem("Show Loop Bar", nullptr, &pane->showLoopBar);
-    }
-    ImGui::Separator();
-    if (ImGui::BeginMenu("Readout")) {
-      bool showRo = pane ? pane->showReadout : false;
-      if (ImGui::MenuItem("Show Readout", "R", showRo, pane != nullptr) && pane) {
-        setPaneShowReadout(*pane, !pane->showReadout);
-      }
-      ImGui::Separator();
-      ImGui::MenuItem("Show Latitude/Longitude", nullptr, &myReadoutPrefs.showLatLon);
-      ImGui::MenuItem("Show Azimuth/Range", nullptr, &myReadoutPrefs.showAzRan);
-      ImGui::MenuItem("Show Height above MSL", nullptr, &myReadoutPrefs.showHtSurface);
-      ImGui::MenuItem("Show Height above Radar", nullptr, &myReadoutPrefs.showHtRadar);
-      ImGui::Separator();
-      if (ImGui::MenuItem("English Units (Kft / nmi)", nullptr, myReadoutPrefs.englishUnits)) {
-        myReadoutPrefs.englishUnits = true;
-      }
-      if (ImGui::MenuItem("Metric Units (km)", nullptr, !myReadoutPrefs.englishUnits)) {
-        myReadoutPrefs.englishUnits = false;
-      }
-      ImGui::Separator();
-      if (ImGui::BeginMenu("Cursor Data Mode")) {
-        if (ImGui::MenuItem("Selected Source / Product Only", nullptr, myReadoutPrefs.displayMode == 0)) {
-          myReadoutPrefs.displayMode = 0;
-        }
-        if (ImGui::MenuItem("Selected Source All Products", nullptr, myReadoutPrefs.displayMode == 1)) {
-          myReadoutPrefs.displayMode = 1;
-        }
-        if (ImGui::MenuItem("All Sources & Products", nullptr, myReadoutPrefs.displayMode == 2)) {
-          myReadoutPrefs.displayMode = 2;
-        }
-        ImGui::EndMenu();
-      }
-      ImGui::EndMenu();
-    }
-    ImGui::Separator();
-    if (ImGui::MenuItem("Edit Preferences...", "Ctrl+,")) {
-      myPrefsDialog.open();
-    }
-    ImGui::EndMenu();
-  }
-
-  if (ImGui::BeginMenu("Products")) {
-    for (const auto& src : myData.sources()) {
-      if (ImGui::BeginMenu(src.name.c_str())) {
-        for (const auto& pkv : src.products) {
-          if (myData.isProductHidden(pkv.first)) continue;
-          if (ImGui::MenuItem(pkv.first.c_str()) && pane) {
-            addProductToPane(*pane, src.name, pkv.first, pkv.second.latestSubtype);
-          }
-        }
-        ImGui::EndMenu();
-      }
-    }
-    if (myData.sources().empty()) {
-      ImGui::TextDisabled("No data sources loaded");
-    }
-    ImGui::EndMenu();
-  }
-
-  if (ImGui::BeginMenu("Overlays")) {
-    if (ImGui::MenuItem("Add Map Overlay...")) myShowAddMapModal = true;
-    if (pane) {
-      ImGui::Separator();
-      ImGui::MenuItem("Show Base Map", nullptr, &pane->baseMap.visible);
-      ImGui::MenuItem("Status Text", nullptr, &pane->showStatusText);
-      ImGui::MenuItem("Polar Legend", nullptr, &pane->showLegend);
-      ImGui::MenuItem("Grid Legend", nullptr, &pane->showLatLonGrid);
-    }
-    ImGui::EndMenu();
-  }
-
   if (ImGui::BeginMenu("Help")) {
-    if (ImGui::MenuItem("About WG")) myAboutDialog.open();
+    if (ImGui::MenuItem("About RGUI")) myAboutDialog.open();
     ImGui::EndMenu();
   }
 
@@ -264,66 +344,6 @@ void wg_App::drawToolbar()
     DisplayPane* pane = activePane();
     const bool hasPane = (pane != nullptr);
 
-    // 1. Color Key toggle
-    if (drawToolbarIconButton("##tb_colorkey", myIcons, IconId::ColorKey,
-                              "Color Key", hasPane && pane->showColorKey, hasPane,
-                              btnSz, iconSz) && pane) {
-      pane->showColorKey = !pane->showColorKey;
-    }
-    ImGui::SameLine();
-
-    // 2. Readout toggle
-    if (drawToolbarIconButton("##tb_readout", myIcons, IconId::Readout,
-                              "Readout (R)", hasPane && pane->showReadout, hasPane,
-                              btnSz, iconSz) && pane) {
-      setPaneShowReadout(*pane, !pane->showReadout);
-    }
-    ImGui::SameLine();
-
-    drawToolbarSeparator(btnSz, sepH);
-    ImGui::SameLine();
-
-    // 3. Loop toggle
-    if (drawToolbarIconButton("##tb_loop", myIcons, IconId::Loop,
-                              "Loop (Space)", hasPane && pane->looping, hasPane,
-                              btnSz, iconSz) && pane) {
-      pane->looping = !pane->looping;
-    }
-    ImGui::SameLine();
-
-    // 4. Auto-Update toggle
-    if (drawToolbarIconButton("##tb_update", myIcons, IconId::AutoUpdate,
-                              "Auto-Update", hasPane && pane->autoUpdate, hasPane,
-                              btnSz, iconSz) && pane) {
-      pane->autoUpdate = !pane->autoUpdate;
-    }
-    ImGui::SameLine();
-
-    drawToolbarSeparator(btnSz, sepH);
-    ImGui::SameLine();
-
-    // 5. Flat Projection / Plan View toggle
-    const bool isFlat = hasPane && pane->flatProjection;
-    if (drawToolbarIconButton("##tb_planview", myIcons, IconId::PlanView,
-                              "Flat Projection / Plan View (Numpad 5)", isFlat, hasPane,
-                              btnSz, iconSz) && pane) {
-      setPaneFlatProjection(*pane, !pane->flatProjection);
-    }
-    ImGui::SameLine();
-
-    // 5b. Vertical Slice view toggle
-    const bool isVS = hasPane && pane->slice.isVSliceActive();
-    if (drawToolbarIconButton("##tb_vslice", myIcons, IconId::VSlice,
-                              "Vertical Slice View", isVS, hasPane,
-                              btnSz, iconSz) && pane) {
-      setPaneShowVerticalSlice(*pane, !isVS);
-    }
-    ImGui::SameLine();
-
-    drawToolbarSeparator(btnSz, sepH);
-    ImGui::SameLine();
-
-    // 6. Product Time Navigation group (Back, Sync, Next, Latest)
     ProductLayer* selLayer = nullptr;
     if (pane && pane->selectedProductIdx >= 0 &&
         pane->selectedProductIdx < static_cast<int>(pane->products.size())) {
@@ -341,47 +361,141 @@ void wg_App::drawToolbar()
 
     const RgTime simTime = hasPane ? effectivePaneSimTime(*pane) : myData.globalLatestTime();
 
-    std::string backTip = (hasSel && nav.prevTime.valid)
-                            ? ("Back: " + wg_DataManager::formatTimeHMS(nav.prevTime.entry.time))
-                            : "Back (None)";
-    if (drawToolbarIconButton("##tb_back", myIcons, IconId::NavBack, backTip.c_str(),
-                              false, hasSel && nav.prevTime.valid,
-                              btnSz, iconSz) && pane && selLayer) {
-      gotoRecord(*pane, pane->selectedProductIdx, nav.prevTime.entry, NavKind::Time);
-    }
-    ImGui::SameLine();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const float grpPadX = std::round(3.0f * scale);
+    const float grpPadY = std::max(1.0f, std::min(padY - 1.0f, std::round(2.0f * scale)));
+    const float grpGap = std::round(8.0f * scale);
+    const float grpRounding = std::max(3.0f, ImGui::GetStyle().FrameRounding);
+    const ImU32 grpBg = ImGui::GetColorU32(ImGuiCol_FrameBg, 0.45f);
+    const ImU32 grpBorder = ImGui::GetColorU32(ImGuiCol_Border, 0.75f);
 
-    const bool canSync = hasSel && (selLayer->currentTime != simTime);
-    std::string syncTip = canSync
-                            ? ("Sync Simtime to " + wg_DataManager::formatTimeHMS(selLayer->currentTime))
-                            : "Synced";
-    if (drawToolbarIconButton("##tb_sync", myIcons, IconId::NavSync, syncTip.c_str(),
-                              false, canSync,
-                              btnSz, iconSz) && pane) {
-      syncPaneToSelectedLayer(*pane);
-    }
-    ImGui::SameLine();
+    auto drawToolbarGroup = [&](auto&& drawButtonsFn) {
+      dl->ChannelsSplit(2);
+      dl->ChannelsSetCurrent(1);
+      const float x0 = ImGui::GetCursorScreenPos().x;
+      const float y0 = ImGui::GetCursorScreenPos().y - grpPadY;
+      ImGui::Dummy(ImVec2(grpPadX, btnSz));
+      ImGui::SameLine(0.0f, 0.0f);
+      drawButtonsFn();
+      ImGui::SameLine(0.0f, 0.0f);
+      ImGui::Dummy(ImVec2(grpPadX, btnSz));
+      const float x1 = ImGui::GetItemRectMax().x;
+      const float y1 = y0 + btnSz + grpPadY * 2.0f;
+      dl->ChannelsSetCurrent(0);
+      dl->AddRectFilled(ImVec2(x0, y0), ImVec2(x1, y1), grpBg, grpRounding);
+      dl->AddRect(ImVec2(x0, y0), ImVec2(x1, y1), grpBorder, grpRounding);
+      dl->ChannelsMerge();
+    };
 
-    std::string nextTip = (hasSel && nav.nextTime.valid)
-                            ? ("Next: " + wg_DataManager::formatTimeHMS(nav.nextTime.entry.time))
-                            : "Next (At latest)";
-    if (drawToolbarIconButton("##tb_next", myIcons, IconId::NavNext, nextTip.c_str(),
-                              false, hasSel && nav.nextTime.valid,
-                              btnSz, iconSz) && pane && selLayer) {
-      gotoRecord(*pane, pane->selectedProductIdx, nav.nextTime.entry, NavKind::Time);
-    }
-    ImGui::SameLine();
+    // Group 1: Navigate (Back, Sync, Next, Latest | Loop, Auto-Update)
+    drawToolbarGroup([&]() {
+      std::string backTip = (hasSel && nav.prevTime.valid)
+                              ? ("Back: " + wg_DataManager::formatTimeHMS(nav.prevTime.entry.time))
+                              : "Back (None)";
+      if (drawToolbarIconButton("##tb_back", myIcons, IconId::NavBack, backTip.c_str(),
+                                false, hasSel && nav.prevTime.valid,
+                                btnSz, iconSz) && pane && selLayer) {
+        gotoRecord(*pane, pane->selectedProductIdx, nav.prevTime.entry, NavKind::Time);
+      }
+      ImGui::SameLine();
 
-    const bool canLatest = hasSel && nav.latestTime.valid &&
-                           (nav.latestTime.entry.time != selLayer->currentTime);
-    std::string latestTip = canLatest
-                              ? ("Latest: " + wg_DataManager::formatTimeHMS(nav.latestTime.entry.time))
-                              : "Latest (Already at latest)";
-    if (drawToolbarIconButton("##tb_latest", myIcons, IconId::NavLatest, latestTip.c_str(),
-                              false, canLatest,
-                              btnSz, iconSz) && pane && selLayer) {
-      gotoRecord(*pane, pane->selectedProductIdx, nav.latestTime.entry, NavKind::Time);
-    }
+      const bool canSync = hasSel && (selLayer->currentTime != simTime);
+      std::string syncTip = canSync
+                              ? ("Sync Simtime to " + wg_DataManager::formatTimeHMS(selLayer->currentTime))
+                              : "Synced";
+      if (drawToolbarIconButton("##tb_sync", myIcons, IconId::NavSync, syncTip.c_str(),
+                                false, canSync,
+                                btnSz, iconSz) && pane) {
+        syncPaneToSelectedLayer(*pane);
+      }
+      ImGui::SameLine();
+
+      std::string nextTip = (hasSel && nav.nextTime.valid)
+                              ? ("Next: " + wg_DataManager::formatTimeHMS(nav.nextTime.entry.time))
+                              : "Next (At latest)";
+      if (drawToolbarIconButton("##tb_next", myIcons, IconId::NavNext, nextTip.c_str(),
+                                false, hasSel && nav.nextTime.valid,
+                                btnSz, iconSz) && pane && selLayer) {
+        gotoRecord(*pane, pane->selectedProductIdx, nav.nextTime.entry, NavKind::Time);
+      }
+      ImGui::SameLine();
+
+      const bool canLatest = hasSel && nav.latestTime.valid &&
+                             (nav.latestTime.entry.time != selLayer->currentTime);
+      std::string latestTip = canLatest
+                                ? ("Latest: " + wg_DataManager::formatTimeHMS(nav.latestTime.entry.time))
+                                : "Latest (Already at latest)";
+      if (drawToolbarIconButton("##tb_latest", myIcons, IconId::NavLatest, latestTip.c_str(),
+                                false, canLatest,
+                                btnSz, iconSz) && pane && selLayer) {
+        gotoRecord(*pane, pane->selectedProductIdx, nav.latestTime.entry, NavKind::Time);
+      }
+      ImGui::SameLine();
+
+      drawToolbarSeparator(btnSz, sepH);
+      ImGui::SameLine();
+
+      if (drawToolbarIconButton("##tb_loop", myIcons, IconId::Loop,
+                                "Loop (Space)", hasPane && pane->looping, hasPane,
+                                btnSz, iconSz) && pane) {
+        pane->looping = !pane->looping;
+      }
+      ImGui::SameLine();
+
+      if (drawToolbarIconButton("##tb_update", myIcons, IconId::AutoUpdate,
+                                "Auto-Update", hasPane && pane->autoUpdate, hasPane,
+                                btnSz, iconSz) && pane) {
+        pane->autoUpdate = !pane->autoUpdate;
+      }
+    });
+    ImGui::SameLine(0.0f, grpGap);
+
+    // Group 2: Tools (2D Tracking Tool, Vertical Slice Tool)
+    drawToolbarGroup([&]() {
+      if (drawToolbarIconButton("##tb_table2d", myIcons, IconId::Table2D,
+                                "2D Tracking Tool", hasPane && pane->show2DTable, hasPane,
+                                btnSz, iconSz) && pane) {
+        pane->show2DTable = !pane->show2DTable;
+      }
+      ImGui::SameLine();
+
+      const bool isVS = hasPane && pane->slice.isVSliceActive();
+      if (drawToolbarIconButton("##tb_vslice", myIcons, IconId::VSlice,
+                                "Vertical Slice Tool", isVS, hasPane,
+                                btnSz, iconSz) && pane) {
+        setPaneShowVerticalSlice(*pane, !isVS);
+      }
+    });
+    ImGui::SameLine(0.0f, grpGap);
+
+    // Group 3: HUD (Color Key, Readout)
+    drawToolbarGroup([&]() {
+      if (drawToolbarIconButton("##tb_colorkey", myIcons, IconId::ColorKey,
+                                "Color Key", hasPane && pane->showColorKey, hasPane,
+                                btnSz, iconSz) && pane) {
+        pane->showColorKey = !pane->showColorKey;
+      }
+      ImGui::SameLine();
+
+      if (drawToolbarIconButton("##tb_readout", myIcons, IconId::Readout,
+                                "Readout (R)", hasPane && pane->showReadout, hasPane,
+                                btnSz, iconSz) && pane) {
+        setPaneShowReadout(*pane, !pane->showReadout);
+      }
+    });
+    ImGui::SameLine(0.0f, grpGap);
+
+    // Group 4: Camera (Plan View / Flat 2D)
+    drawToolbarGroup([&]() {
+      const bool isFlat = hasPane && pane->flatProjection;
+      if (drawToolbarIconButton("##tb_planview", myIcons, IconId::PlanView,
+                                "Plan View / Flat 2D Projection (Numpad 5)", isFlat, hasPane,
+                                btnSz, iconSz) && pane) {
+        setPaneFlatProjection(*pane, !pane->flatProjection);
+      }
+    });
+
+    const float lastRightX = ImGui::GetItemRectMax().x - ImGui::GetWindowPos().x;
 
     // Right-aligned status text recessed frame (toolbar-pattern)
     std::string simStr;
@@ -398,12 +512,11 @@ void wg_App::drawToolbar()
     const float frameW = textSz.x + 2.0f * padX;
     const float frameH = std::max(btnSz, textSz.y + 6.0f);
     const float rightX = ImGui::GetWindowWidth() - frameW - 8.0f * scale;
-    if (rightX > ImGui::GetCursorPosX() + 10.0f) {
+    if (rightX > lastRightX + 10.0f) {
       ImGui::SameLine(rightX);
       ImGui::Dummy(ImVec2(frameW, frameH));
       const ImVec2 rMin = ImGui::GetItemRectMin();
       const ImVec2 rMax = ImGui::GetItemRectMax();
-      ImDrawList* dl = ImGui::GetWindowDrawList();
       const float rounding = ImGui::GetStyle().FrameRounding;
       dl->AddRectFilled(rMin, rMax, ImGui::GetColorU32(ImGuiCol_FrameBg), rounding);
       dl->AddRect(rMin, rMax, ImGui::GetColorU32(ImGuiCol_Border), rounding);

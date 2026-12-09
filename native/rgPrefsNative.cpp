@@ -709,6 +709,10 @@ bool wg_Prefs::load(const std::string& customPath, PrefState& outState)
           if (readFloatValueChild(roKv.second, "box-bg-opacity", bo)) {
             outState.readout.boxBgOpacity = std::clamp(bo, 0.20f, 1.0f);
           }
+          int rp = outState.readout.placement;
+          if (readIntValueChild(roKv.second, "placement", rp)) {
+            outState.readout.placement = std::clamp(rp, 0, 4);
+          }
         }
 
         // <snapshot>
@@ -902,15 +906,28 @@ bool wg_Prefs::load(const std::string& customPath, PrefState& outState)
             readAttrBool(w, "loopbar", pw.showLoopBar);
             readAttrBool(w, "readout", pw.showReadout);
             readAttrBool(w, "statustext", pw.showStatusText);
-            float stOp = pw.statusTextOpacity;
-            if (readAttrFloat(w, "statustext_opacity", stOp)) {
-              pw.statusTextOpacity = std::clamp(stOp, 0.1f, 1.0f);
-            }
             readAttrBool(w, "legend", pw.showLegend);
             readAttrBool(w, "llggrid", pw.showLatLonGrid);
             int ovIdx = pw.selectedOverlayIdx;
             if (readAttrInt(w, "selected_overlay", ovIdx)) {
               pw.selectedOverlayIdx = std::max(0, ovIdx);
+            }
+            std::string ovOrderStr;
+            if (readAttrString(w, "overlay_order", ovOrderStr) && !ovOrderStr.empty()) {
+              size_t start = 0;
+              while (start <= ovOrderStr.size()) {
+                const size_t comma = ovOrderStr.find(',', start);
+                std::string tok = (comma == std::string::npos)
+                  ? ovOrderStr.substr(start)
+                  : ovOrderStr.substr(start, comma - start);
+                const size_t first = tok.find_first_not_of(" \t\r\n");
+                const size_t last = tok.find_last_not_of(" \t\r\n");
+                if (first != std::string::npos && last != std::string::npos) {
+                  pw.overlayOrder.push_back(tok.substr(first, last - first + 1));
+                }
+                if (comma == std::string::npos) break;
+                start = comma + 1;
+              }
             }
             readAttrBool(w, "vslice_view", pw.showVerticalSlice);
             readAttrBool(w, "cappi_view", pw.showCappiView);
@@ -1041,10 +1058,17 @@ bool wg_Prefs::save(const PrefState& state)
     we.put("<xmlattr>.name", w.name);
     we.put("<xmlattr>.readout", w.showReadout ? 1 : 0);
     we.put("<xmlattr>.statustext", w.showStatusText ? 1 : 0);
-    we.put("<xmlattr>.statustext_opacity", formatFloat(std::clamp(w.statusTextOpacity, 0.1f, 1.0f), "%.3f"));
     we.put("<xmlattr>.legend", w.showLegend ? 1 : 0);
     we.put("<xmlattr>.llggrid", w.showLatLonGrid ? 1 : 0);
     we.put("<xmlattr>.selected_overlay", std::max(0, w.selectedOverlayIdx));
+    if (!w.overlayOrder.empty()) {
+      std::string joined;
+      for (size_t i = 0; i < w.overlayOrder.size(); ++i) {
+        if (i > 0) joined += ',';
+        joined += w.overlayOrder[i];
+      }
+      we.put("<xmlattr>.overlay_order", joined);
+    }
     we.put("<xmlattr>.vslice_view", w.showVerticalSlice ? 1 : 0);
     we.put("<xmlattr>.cappi_view", w.showCappiView ? 1 : 0);
     we.put("<xmlattr>.ppi_view", w.showPpiView ? 1 : 0);
@@ -1257,6 +1281,7 @@ bool wg_Prefs::save(const PrefState& state)
   setOptionColor(optionsElem, {"readout", "crosshair-color"},
                  state.readout.crosshairR, state.readout.crosshairG, state.readout.crosshairB, 255);
   setOptionFloat(optionsElem, {"readout", "box-bg-opacity"}, std::clamp(state.readout.boxBgOpacity, 0.20f, 1.0f));
+  setOptionInt(optionsElem, {"readout", "placement"}, std::clamp(state.readout.placement, 0, 4));
 
   // <snapshot>
   setOptionBool(optionsElem, {"snapshot", "autoopen"}, state.snapshot.autoOpen);

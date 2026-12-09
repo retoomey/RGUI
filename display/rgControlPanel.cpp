@@ -43,9 +43,10 @@ std::string pickDefaultLabelField(const std::vector<std::string>& fields)
   return fields.front();
 }
 
-template <typename SeedFn>
+template <typename SeedFn, typename JumpFn>
 void drawTableTrackModeControls(DisplayPane& pane, float propAvail, float ctrlW,
-                              float textScale, SeedFn&& seedPinFn)
+                              float textScale, SeedFn&& seedPinFn,
+                              JumpFn&& jumpToPinFn)
 {
   static const char* kTrackModes[] = {
     "Pin Tracking Location",
@@ -75,6 +76,14 @@ void drawTableTrackModeControls(DisplayPane& pane, float propAvail, float ctrlW,
   }
 
   if (pane.table2D.trackMode == TableTrackMode::Location) {
+    const ImGuiStyle& st = ImGui::GetStyle();
+    auto sameLineIfFits = [&](float nextItemW) {
+      const float curRight = ImGui::GetItemRectMax().x - ImGui::GetWindowPos().x;
+      const float maxRight = ImGui::GetWindowContentRegionMax().x;
+      if (curRight + st.ItemSpacing.x + nextItemW <= maxRight) {
+        ImGui::SameLine();
+      }
+    };
     const float coordW = std::min(140.0f * textScale, std::max(80.0f, propAvail * 0.34f));
     double lat = pane.table2D.pinLat;
     double lon = pane.table2D.pinLon;
@@ -83,10 +92,19 @@ void drawTableTrackModeControls(DisplayPane& pane, float propAvail, float ctrlW,
       pane.table2D.pinLat = std::clamp(lat, -90.0, 90.0);
       pane.table2D.hasPinLocation = true;
     }
+    sameLineIfFits(coordW + st.ItemInnerSpacing.x + ImGui::CalcTextSize("Lon").x);
     ImGui::SetNextItemWidth(coordW);
     if (ImGui::InputDouble("Lon##table2d_lon", &lon, 0.01, 0.1, "%.4f")) {
       pane.table2D.pinLon = std::clamp(lon, -180.0, 180.0);
       pane.table2D.hasPinLocation = true;
+    }
+    const float jumpBtnW = ImGui::CalcTextSize("Jump").x + st.FramePadding.x * 2.0f;
+    sameLineIfFits(jumpBtnW);
+    if (ImGui::Button("Jump##table2d_jump")) {
+      jumpToPinFn();
+    }
+    if (ImGui::IsItemHovered()) {
+      ImGui::SetTooltip("Center the map camera on the pinned 2D Table location.");
     }
   } else if (pane.table2D.trackMode == TableTrackMode::Camera) {
     ImGui::Text("Camera: %.4f, %.4f", pane.camera.latDeg(), pane.camera.lonDeg());
@@ -445,8 +463,24 @@ void wg_App::drawProductsTab(DisplayPane* pane)
         gotoRecord(*pane, pane->selectedProductIdx, nav.latestPrevSubtype.entry, NavKind::SubDownLatest);
       }
 
-      // Row 4: [ ] | [baseSubtype] | [ ] | [latestBaseSubtype]
+      // Row 4: [Loop] | [baseSubtype] | [ ] | [latestBaseSubtype]
       ImGui::TableNextRow();
+      ImGui::TableSetColumnIndex(0);
+      const bool isLooping = pane->looping;
+      if (isLooping) {
+        ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_ButtonActive));
+      }
+      if (drawNavIconButton("##prod_loop", myIcons, IconId::Loop, "Loop", btnSz, true, navIconSz,
+                            isLooping ? "Pause loop (Space)" : "Play loop (Space)")) {
+        pane->looping = !pane->looping;
+      }
+      if (isLooping) {
+        ImGui::GetWindowDrawList()->AddRect(
+          ImGui::GetItemRectMin(), ImGui::GetItemRectMax(),
+          ImGui::GetColorU32(ImGuiCol_CheckMark), st.FrameRounding);
+        ImGui::PopStyleColor();
+      }
+
       ImGui::TableSetColumnIndex(1);
       std::string baseSubText = nav.baseSubtype.valid ? nav.baseSubtype.entry.subtype : "None";
       std::string baseSubTip = nav.baseSubtype.valid
@@ -492,7 +526,7 @@ void wg_App::drawCameraTab(DisplayPane* pane)
   const float availH = ImGui::GetContentRegionAvail().y;
   const bool splitCols = (availW >= 580.0f * myUiMetrics.textScale);
   const float leftW = splitCols
-    ? std::clamp(availW * 0.40f, 250.0f * myUiMetrics.textScale, 420.0f * myUiMetrics.textScale)
+    ? std::clamp(availW * 0.44f, 260.0f * myUiMetrics.textScale, 500.0f * myUiMetrics.textScale)
     : 0.0f;
   const float leftH = splitCols
     ? 0.0f
@@ -509,7 +543,7 @@ void wg_App::drawCameraTab(DisplayPane* pane)
 
   ImGui::BeginChild("##camera_wrap", ImVec2(leftW, leftH), true);
   ImGui::Text("Camera (%s)", pane->title.c_str());
-  const char* hintTxt = "Drag sliders or Ctrl+Click to type";
+  const char* hintTxt = "Sliders: drag or Ctrl+Click to type";
   const float hintW = ImGui::CalcTextSize(hintTxt).x;
   const float hdrCurRight = ImGui::GetItemRectMax().x - ImGui::GetWindowPos().x;
   const float hdrMaxRight = ImGui::GetWindowContentRegionMax().x;
@@ -536,8 +570,14 @@ void wg_App::drawCameraTab(DisplayPane* pane)
   const float minSliderW = std::ceil(std::max(
     96.0f * myUiMetrics.textScale,
     ImGui::CalcTextSize("-180.0000").x + st.FramePadding.x * 2.0f + 16.0f));
+  const float minCoordInputW = std::ceil(std::max(
+    136.0f * myUiMetrics.textScale,
+    ImGui::CalcTextSize("-180.0000").x +
+    st.FramePadding.x * 2.0f +
+    (myUiMetrics.frameH + st.ItemInnerSpacing.x) * 2.0f + 10.0f));
+  const float minControlW = std::max(minSliderW, minCoordInputW);
   const float twoColCellOverhead = st.CellPadding.x * 4.0f + st.ItemInnerSpacing.x * 2.0f + 8.0f;
-  const bool fitsTwoCols = (camAvailW >= 2.0f * (minSliderW + maxLabelW) + twoColCellOverhead);
+  const bool fitsTwoCols = (camAvailW >= 2.0f * (minControlW + maxLabelW) + twoColCellOverhead);
   const int cols = fitsTwoCols ? 2 : 1;
 
   bool changed = false;
@@ -545,13 +585,11 @@ void wg_App::drawCameraTab(DisplayPane* pane)
   if (ImGui::BeginTable("##cam_grid", cols, ImGuiTableFlags_SizingStretchSame)) {
     auto cellItemW = [&]() -> float {
       return std::min(maxSliderW,
-                      std::max(minSliderW, ImGui::GetContentRegionAvail().x - maxLabelW - st.ItemInnerSpacing.x));
+                      std::max(minControlW, ImGui::GetContentRegionAvail().x - maxLabelW - st.ItemInnerSpacing.x));
     };
 
     const double latMin = -89.4;
     const double latMax = 89.4;
-    const double lonMin = -180.0;
-    const double lonMax = 180.0;
     const double htMin = 1.0;
     const double htMax = earthRadiusKm() * 3.0;
     const double rotMin = 0.0;
@@ -563,12 +601,11 @@ void wg_App::drawCameraTab(DisplayPane* pane)
     ImGui::TableNextRow();
     ImGui::TableSetColumnIndex(0);
     ImGui::SetNextItemWidth(cellItemW());
-    if (ImGui::SliderScalar("Lat (deg)##cam_lat", ImGuiDataType_Double, &lat, &latMin, &latMax, "%.4f",
-                            baseFlags | ImGuiSliderFlags_AlwaysClamp)) {
+    if (ImGui::InputDouble("Lat (deg)##cam_lat", &lat, 0.1, 1.0, "%.4f")) {
       lat = std::clamp(lat, latMin, latMax);
       changed = true;
     }
-    drawHoverTip("Camera target latitude (-89.4 to 89.4 deg).\nDrag to adjust or Ctrl+Click to type.");
+    drawHoverTip("Camera target latitude (-89.4 to 89.4 deg).\nType a value or use -/+ (Ctrl+click for 1.0 deg step).");
 
     if (cols == 2) {
       ImGui::TableSetColumnIndex(1);
@@ -577,14 +614,13 @@ void wg_App::drawCameraTab(DisplayPane* pane)
       ImGui::TableSetColumnIndex(0);
     }
     ImGui::SetNextItemWidth(cellItemW());
-    if (ImGui::SliderScalar("Lon (deg)##cam_lon", ImGuiDataType_Double, &lon, &lonMin, &lonMax, "%.4f",
-                            baseFlags)) {
+    if (ImGui::InputDouble("Lon (deg)##cam_lon", &lon, 0.1, 1.0, "%.4f")) {
       lon = std::fmod(lon, 360.0);
       while (lon <= -180.0) lon += 360.0;
       while (lon > 180.0) lon -= 360.0;
       changed = true;
     }
-    drawHoverTip("Camera target longitude (-180 to 180 deg).\nDrag to adjust or Ctrl+Click to type.");
+    drawHoverTip("Camera target longitude (-180 to 180 deg).\nType a value or use -/+ (Ctrl+click for 1.0 deg step).");
 
     ImGui::TableNextRow();
     ImGui::TableSetColumnIndex(0);
@@ -649,14 +685,16 @@ void wg_App::drawCameraTab(DisplayPane* pane)
   };
 
   ImGui::Spacing();
-  if (ImGui::Button("Plan View")) {
-    setPaneFlatProjection(*pane, true);
+  bool flat = pane->flatProjection;
+  if (ImGui::Checkbox("Plan View (Flat 2D)", &flat)) {
+    setPaneFlatProjection(*pane, flat);
   }
+  drawHoverTip("Toggle flat 2D plan view (resets tilt/rotation) vs 3D spherical globe (Numpad 5).");
   const bool hasSel = (pane->selectedProductIdx >= 0 &&
                        pane->selectedProductIdx < static_cast<int>(pane->products.size()));
-  sameLineIfFits(btnW("JumpTo Product"));
+  sameLineIfFits(btnW("Center on Active Product"));
   ImGui::BeginDisabled(!hasSel);
-  if (ImGui::Button("JumpTo Product") && hasSel) {
+  if (ImGui::Button("Center on Active Product") && hasSel) {
     jumpToProductCenter(*pane, pane->selectedProductIdx);
   }
   ImGui::EndDisabled();
@@ -667,9 +705,9 @@ void wg_App::drawCameraTab(DisplayPane* pane)
     ImGui::SameLine();
   }
 
-  // Right / bottom panel: Saved Camera Views (Bookmarks)
+  // Right / bottom panel: Saved Camera Waypoints (Bookmarks)
   ImGui::BeginChild("##cam_views_wrap", ImVec2(0.0f, 0.0f), true);
-  ImGui::Text("Saved Views (%zu)", myCameraBookmarks.size());
+  ImGui::Text("Saved Waypoints (%zu)", myCameraBookmarks.size());
   const char* viewsHint = "Double-click to jump";
   const float viewsHintW = ImGui::CalcTextSize(viewsHint).x;
   const float viewsCurRight = ImGui::GetItemRectMax().x - ImGui::GetWindowPos().x;
@@ -705,7 +743,7 @@ void wg_App::drawCameraTab(DisplayPane* pane)
   const float saveBtnW = std::max(btnW("Add"), btnW("Update")) + 6.0f;
   ImGui::SetNextItemWidth(std::max(80.0f, ImGui::GetContentRegionAvail().x - saveBtnW - st.ItemSpacing.x));
   const bool enterPressed = ImGui::InputTextWithHint(
-    "##cam_view_name", "View name...", myCameraViewNameBuf, sizeof(myCameraViewNameBuf),
+    "##cam_view_name", "Waypoint name...", myCameraViewNameBuf, sizeof(myCameraViewNameBuf),
     ImGuiInputTextFlags_EnterReturnsTrue);
   ImGui::SameLine();
   ImGui::BeginDisabled(trimmedName.empty());
@@ -714,22 +752,22 @@ void wg_App::drawCameraTab(DisplayPane* pane)
   ImGui::EndDisabled();
   if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
     ImGui::SetTooltip(existingIdx >= 0
-      ? "Overwrite existing view '%s' with the current camera."
-      : "Save the current camera position as a new view.",
+      ? "Overwrite existing waypoint '%s' with the current camera."
+      : "Save the current camera position as a new waypoint.",
       trimmedName.c_str());
   }
   if ((saveClicked || enterPressed) && !trimmedName.empty()) {
     saveCameraBookmark(*pane, trimmedName);
   }
 
-  // Middle scrollable table of saved camera views
+  // Middle scrollable table of saved camera waypoints
   const float footerH = myUiMetrics.frameH + st.ItemSpacing.y;
   const float tableH = std::max(myUiMetrics.frameH * 2.5f, ImGui::GetContentRegionAvail().y - footerH);
 
   if (myCameraBookmarks.empty()) {
     ImGui::BeginChild("##cam_views_empty", ImVec2(0.0f, tableH), true);
     ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
-    ImGui::TextWrapped("No saved camera views yet. Enter a name above and click Add to save the current camera position.");
+    ImGui::TextWrapped("No saved camera waypoints yet. Enter a name above and click Add to save the current camera position.");
     ImGui::PopStyleColor();
     ImGui::EndChild();
   } else {
@@ -767,7 +805,7 @@ void wg_App::drawCameraTab(DisplayPane* pane)
 
         if (ImGui::BeginPopupContextItem("##cam_view_ctx")) {
           selectCameraBookmark(i);
-          if (ImGui::MenuItem("Jump to View")) {
+          if (ImGui::MenuItem("Jump to Waypoint")) {
             pendingJumpIdx = i;
           }
           if (ImGui::MenuItem("Update to Current Camera")) {
@@ -881,7 +919,7 @@ void wg_App::drawFeaturesTab(DisplayPane* pane)
       drawFeaturesHudSubTab(*pane);
       ImGui::EndTabItem();
     }
-    if (ImGui::BeginTabItem("Maps")) {
+    if (ImGui::BeginTabItem("Maps/Overlays")) {
       myFeaturesSubTab = 2;
       myViewTableFocusedRow = -1;
       myOverlayItemTableFocusedRow = -1;
@@ -1136,8 +1174,18 @@ void wg_App::drawFeaturesToolsSubTab(DisplayPane& pane)
 
   switch (sel.kind) {
     case ViewKind::Table2D: {
-      drawTableTrackModeControls(pane, propAvail, ctrlW, myUiMetrics.textScale,
-                                 [&]() { seedTablePinLocation(pane); });
+      drawTableTrackModeControls(
+        pane, propAvail, ctrlW, myUiMetrics.textScale,
+        [&]() { seedTablePinLocation(pane); },
+        [&]() {
+          if (!pane.table2D.hasPinLocation) {
+            seedTablePinLocation(pane);
+          }
+          const double jumpLat = std::clamp(pane.table2D.pinLat, -89.4, 89.4);
+          const double jumpLon = std::clamp(pane.table2D.pinLon, -180.0, 180.0);
+          pane.camera.setLatLon(jumpLat, jumpLon);
+          syncOtherCameras(pane);
+        });
 
       ImGui::Checkbox("Show Table Tracker##table2d_ov", &pane.showTableTracker);
       if (ImGui::IsItemHovered()) {
@@ -1319,8 +1367,7 @@ void wg_App::drawFeaturesHudSubTab(DisplayPane& pane)
   {
     StatusText = 0,
     ColorKey,
-    PolarLegend,
-    GridLegend,
+    Readout,
     TitleBar,
     LoopBar
   };
@@ -1331,24 +1378,22 @@ void wg_App::drawFeaturesHudSubTab(DisplayPane& pane)
     bool visible;
   };
   const OverlayItem items[] = {
-    { OverlayItemKind::StatusText,  "Status Text",  pane.showStatusText },
-    { OverlayItemKind::ColorKey,    "Color Key",    pane.showColorKey },
-    { OverlayItemKind::PolarLegend, "Polar Legend", pane.showLegend },
-    { OverlayItemKind::GridLegend,  "Grid Legend",  pane.showLatLonGrid },
-    { OverlayItemKind::TitleBar,    "Title Bar",    pane.showTitleBar },
-    { OverlayItemKind::LoopBar,     "Loop Bar",     pane.showLoopBar },
+    { OverlayItemKind::StatusText, "Status Text", pane.showStatusText },
+    { OverlayItemKind::ColorKey,   "Color Key",   pane.showColorKey },
+    { OverlayItemKind::Readout,    "Readout",     pane.showReadout },
+    { OverlayItemKind::TitleBar,   "Title Bar",   pane.showTitleBar },
+    { OverlayItemKind::LoopBar,    "Loop Bar",    pane.showLoopBar },
   };
   constexpr int kNumItems = static_cast<int>(sizeof(items) / sizeof(items[0]));
   mySelectedOverlayItemIdx = std::clamp(mySelectedOverlayItemIdx, 0, kNumItems - 1);
 
   auto setItemVisible = [&](OverlayItemKind kind, bool vis) {
     switch (kind) {
-      case OverlayItemKind::StatusText:  pane.showStatusText = vis; break;
-      case OverlayItemKind::ColorKey:    pane.showColorKey = vis; break;
-      case OverlayItemKind::PolarLegend: pane.showLegend = vis; break;
-      case OverlayItemKind::GridLegend:  pane.showLatLonGrid = vis; break;
-      case OverlayItemKind::TitleBar:    pane.showTitleBar = vis; break;
-      case OverlayItemKind::LoopBar:     pane.showLoopBar = vis; break;
+      case OverlayItemKind::StatusText: pane.showStatusText = vis; break;
+      case OverlayItemKind::ColorKey:   pane.showColorKey = vis; break;
+      case OverlayItemKind::Readout:    setPaneShowReadout(pane, vis); break;
+      case OverlayItemKind::TitleBar:   pane.showTitleBar = vis; break;
+      case OverlayItemKind::LoopBar:    pane.showLoopBar = vis; break;
     }
   };
 
@@ -1414,10 +1459,13 @@ void wg_App::drawFeaturesHudSubTab(DisplayPane& pane)
 
   switch (sel.kind) {
     case OverlayItemKind::StatusText: {
-      float op = std::clamp(pane.statusTextOpacity, 0.1f, 1.0f);
+      float bgOp = std::clamp(myReadoutPrefs.boxBgOpacity, 0.20f, 1.0f);
       ImGui::SetNextItemWidth(ctrlW);
-      if (ImGui::SliderFloat("Opacity##ov_stat_op", &op, 0.1f, 1.0f, "%.2f")) {
-        pane.statusTextOpacity = std::clamp(op, 0.1f, 1.0f);
+      if (ImGui::SliderFloat("Box Opacity##ov_stat_op", &bgOp, 0.20f, 1.0f, "%.2f")) {
+        myReadoutPrefs.boxBgOpacity = std::clamp(bgOp, 0.20f, 1.0f);
+      }
+      if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("Shared background box opacity for Readout and Status Text.");
       }
       ImGui::Spacing();
       const char* modeStr = (myStatusTextPrefs.type == 2)
@@ -1459,106 +1507,36 @@ void wg_App::drawFeaturesHudSubTab(DisplayPane& pane)
       break;
     }
 
-    case OverlayItemKind::PolarLegend: {
-      float op = std::clamp(myLegendPrefs.colorA / 255.0f, 0.1f, 1.0f);
+    case OverlayItemKind::Readout: {
+      static const char* kReadoutPlacements[] = {
+        "Follow Cursor", "Top-Left", "Top-Right", "Bottom-Left", "Bottom-Right"
+      };
+      myReadoutPrefs.placement = std::clamp(myReadoutPrefs.placement, 0, 4);
       ImGui::SetNextItemWidth(ctrlW);
-      if (ImGui::SliderFloat("Opacity##ov_leg_op", &op, 0.1f, 1.0f, "%.2f")) {
-        myLegendPrefs.colorA = static_cast<unsigned char>(std::clamp(op * 255.0f, 25.0f, 255.0f));
-      }
-      const float compactW = std::min(140.0f * myUiMetrics.textScale, std::max(80.0f, propAvail * 0.36f));
-      ImGui::SetNextItemWidth(compactW);
-      if (myReadoutPrefs.englishUnits) {
-        int gapNmi = std::max(1, static_cast<int>(std::lround(myLegendPrefs.gridGapKm / 1.852f)));
-        if (ImGui::InputInt("Ring Gap (nmi)##ov_leg_gap", &gapNmi, 5, 25)) {
-          gapNmi = std::clamp(gapNmi, 1, 540);
-          myLegendPrefs.gridGapKm = std::clamp(static_cast<float>(gapNmi) * 1.852f, 2.0f, 1000.0f);
-        }
-      } else {
-        int gapKm = static_cast<int>(std::lround(myLegendPrefs.gridGapKm));
-        if (ImGui::InputInt("Ring Gap (km)##ov_leg_gap", &gapKm, 5, 25)) {
-          myLegendPrefs.gridGapKm = static_cast<float>(std::clamp(gapKm, 2, 1000));
-        }
+      ImGui::Combo("Placement##ov_ro_place", &myReadoutPrefs.placement, kReadoutPlacements, 5);
+
+      float bgOp = std::clamp(myReadoutPrefs.boxBgOpacity, 0.20f, 1.0f);
+      ImGui::SetNextItemWidth(ctrlW);
+      if (ImGui::SliderFloat("Box Opacity##ov_ro_op", &bgOp, 0.20f, 1.0f, "%.2f")) {
+        myReadoutPrefs.boxBgOpacity = std::clamp(bgOp, 0.20f, 1.0f);
       }
       if (ImGui::IsItemHovered()) {
-        ImGui::SetTooltip("Units follow Preferences -> Overlays & Viewport (English nmi / Metric km).");
+        ImGui::SetTooltip("Shared background box opacity for Readout and Status Text.");
       }
 
-      int lineW = myLegendPrefs.lineSize;
-      ImGui::SetNextItemWidth(compactW);
-      if (ImGui::InputInt("Line Thickness##ov_leg_lw", &lineW, 1, 1)) {
-        myLegendPrefs.lineSize = std::clamp(lineW, 1, 5);
-      }
+      ImGui::Checkbox("Show Crosshair##ov_ro_cross", &myReadoutPrefs.showCrosshair);
 
-      float legCol[3] = {
-        myLegendPrefs.colorR / 255.0f,
-        myLegendPrefs.colorG / 255.0f,
-        myLegendPrefs.colorB / 255.0f
-      };
-      ImGui::SetNextItemWidth(ctrlW);
-      if (ImGui::ColorEdit3("Line Color##ov_leg_col", legCol)) {
-        myLegendPrefs.colorR = static_cast<unsigned char>(std::clamp(legCol[0] * 255.0f, 0.0f, 255.0f));
-        myLegendPrefs.colorG = static_cast<unsigned char>(std::clamp(legCol[1] * 255.0f, 0.0f, 255.0f));
-        myLegendPrefs.colorB = static_cast<unsigned char>(std::clamp(legCol[2] * 255.0f, 0.0f, 255.0f));
+      const char* roModeStr = "Single product";
+      if (myReadoutPrefs.displayMode == 1) roModeStr = "Selected source all";
+      else if (myReadoutPrefs.displayMode == 2) roModeStr = "All sources";
+      const char* roUnitsStr = myReadoutPrefs.englishUnits ? "English (Kft/nmi)" : "Metric (km)";
+      ImGui::TextWrapped("Mode: %s | Units: %s", roModeStr, roUnitsStr);
+      ImGui::Spacing();
+      if (ImGui::Button("Readout Preferences...##ov_readout")) {
+        myPrefsDialog.open(wg_PrefsDialog::PageId::Readout);
       }
-
-      ImGui::Checkbox("Show Range Labels##ov_leg_lbl", &myLegendPrefs.showLabels);
-      ImGui::SameLine();
-      if (ImGui::Button("Reset Defaults##ov_leg")) {
-        myLegendPrefs = LegendPrefs{};
-      }
-      drawDisabledWrapped("Draws range rings, 30-deg radials, and cardinal range labels for the active radial product; hides for non-radial products.");
-      break;
-    }
-
-    case OverlayItemKind::GridLegend: {
-      float op = std::clamp(myLatLonGridPrefs.colorA / 255.0f, 0.1f, 1.0f);
-      ImGui::SetNextItemWidth(ctrlW);
-      if (ImGui::SliderFloat("Opacity##ov_llg_op", &op, 0.1f, 1.0f, "%.2f")) {
-        myLatLonGridPrefs.colorA = static_cast<unsigned char>(std::clamp(op * 255.0f, 25.0f, 255.0f));
-      }
-      const float compactW = std::min(140.0f * myUiMetrics.textScale, std::max(80.0f, propAvail * 0.36f));
-      static const char* kLlgModes[] = { "Equal Divisions", "Degree Step" };
-      myLatLonGridPrefs.spacingMode = std::clamp(myLatLonGridPrefs.spacingMode, 0, 1);
-      ImGui::SetNextItemWidth(ctrlW);
-      ImGui::Combo("Spacing##ov_llg_mode", &myLatLonGridPrefs.spacingMode, kLlgModes, 2);
-
-      ImGui::SetNextItemWidth(compactW);
-      if (myLatLonGridPrefs.spacingMode == 0) {
-        int div = std::clamp(myLatLonGridPrefs.divisions, 1, 40);
-        if (ImGui::InputInt("Grid Divisions##ov_llg_div", &div, 1, 5)) {
-          myLatLonGridPrefs.divisions = std::clamp(div, 1, 40);
-        }
-      } else {
-        float step = std::clamp(myLatLonGridPrefs.stepDeg, 0.05f, 30.0f);
-        if (ImGui::InputFloat("Grid Step (deg)##ov_llg_step", &step, 0.25f, 1.0f, "%.2f")) {
-          myLatLonGridPrefs.stepDeg = std::clamp(step, 0.05f, 30.0f);
-        }
-      }
-
-      int lineW = myLatLonGridPrefs.lineSize;
-      ImGui::SetNextItemWidth(compactW);
-      if (ImGui::InputInt("Line Thickness##ov_llg_lw", &lineW, 1, 1)) {
-        myLatLonGridPrefs.lineSize = std::clamp(lineW, 1, 5);
-      }
-
-      float llgCol[3] = {
-        myLatLonGridPrefs.colorR / 255.0f,
-        myLatLonGridPrefs.colorG / 255.0f,
-        myLatLonGridPrefs.colorB / 255.0f
-      };
-      ImGui::SetNextItemWidth(ctrlW);
-      if (ImGui::ColorEdit3("Line Color##ov_llg_col", llgCol)) {
-        myLatLonGridPrefs.colorR = static_cast<unsigned char>(std::clamp(llgCol[0] * 255.0f, 0.0f, 255.0f));
-        myLatLonGridPrefs.colorG = static_cast<unsigned char>(std::clamp(llgCol[1] * 255.0f, 0.0f, 255.0f));
-        myLatLonGridPrefs.colorB = static_cast<unsigned char>(std::clamp(llgCol[2] * 255.0f, 0.0f, 255.0f));
-      }
-
-      ImGui::Checkbox("Show Lat/Lon Labels##ov_llg_lbl", &myLatLonGridPrefs.showLabels);
-      ImGui::SameLine();
-      if (ImGui::Button("Reset Defaults##ov_llg")) {
-        myLatLonGridPrefs = LatLonGridPrefs{};
-      }
-      drawDisabledWrapped("Draws a lat/lon grid and border over the active LatLonGrid product; hides for non-grid products.");
+      ImGui::Spacing();
+      drawDisabledWrapped("Configure readout mode, displayed fields, and crosshair styling in Preferences. Shortcut: R.");
       break;
     }
 
@@ -1601,74 +1579,219 @@ void wg_App::drawFeaturesHudSubTab(DisplayPane& pane)
   ImGui::EndChild();
 }
 
+void wg_App::drawPolarLegendControls(float propAvail, float ctrlW)
+{
+  float op = std::clamp(myLegendPrefs.colorA / 255.0f, 0.1f, 1.0f);
+  ImGui::SetNextItemWidth(ctrlW);
+  if (ImGui::SliderFloat("Opacity##ov_leg_op", &op, 0.1f, 1.0f, "%.2f")) {
+    myLegendPrefs.colorA = static_cast<unsigned char>(std::clamp(op * 255.0f, 25.0f, 255.0f));
+  }
+  const float compactW = std::min(140.0f * myUiMetrics.textScale, std::max(80.0f, propAvail * 0.36f));
+  ImGui::SetNextItemWidth(compactW);
+  if (myReadoutPrefs.englishUnits) {
+    int gapNmi = std::max(1, static_cast<int>(std::lround(myLegendPrefs.gridGapKm / 1.852f)));
+    if (ImGui::InputInt("Ring Gap (nmi)##ov_leg_gap", &gapNmi, 5, 25)) {
+      gapNmi = std::clamp(gapNmi, 1, 540);
+      myLegendPrefs.gridGapKm = std::clamp(static_cast<float>(gapNmi) * 1.852f, 2.0f, 1000.0f);
+    }
+  } else {
+    int gapKm = static_cast<int>(std::lround(myLegendPrefs.gridGapKm));
+    if (ImGui::InputInt("Ring Gap (km)##ov_leg_gap", &gapKm, 5, 25)) {
+      myLegendPrefs.gridGapKm = static_cast<float>(std::clamp(gapKm, 2, 1000));
+    }
+  }
+  if (ImGui::IsItemHovered()) {
+    ImGui::SetTooltip("Units follow Preferences -> Overlays & Viewport (English nmi / Metric km).");
+  }
+
+  int lineW = myLegendPrefs.lineSize;
+  ImGui::SetNextItemWidth(compactW);
+  if (ImGui::InputInt("Line Thickness##ov_leg_lw", &lineW, 1, 1)) {
+    myLegendPrefs.lineSize = std::clamp(lineW, 1, 5);
+  }
+
+  float legCol[3] = {
+    myLegendPrefs.colorR / 255.0f,
+    myLegendPrefs.colorG / 255.0f,
+    myLegendPrefs.colorB / 255.0f
+  };
+  ImGui::SetNextItemWidth(ctrlW);
+  if (ImGui::ColorEdit3("Line Color##ov_leg_col", legCol)) {
+    myLegendPrefs.colorR = static_cast<unsigned char>(std::clamp(legCol[0] * 255.0f, 0.0f, 255.0f));
+    myLegendPrefs.colorG = static_cast<unsigned char>(std::clamp(legCol[1] * 255.0f, 0.0f, 255.0f));
+    myLegendPrefs.colorB = static_cast<unsigned char>(std::clamp(legCol[2] * 255.0f, 0.0f, 255.0f));
+  }
+
+  ImGui::Checkbox("Show Range Labels##ov_leg_lbl", &myLegendPrefs.showLabels);
+  ImGui::SameLine();
+  if (ImGui::Button("Reset Defaults##ov_leg")) {
+    myLegendPrefs = LegendPrefs{};
+  }
+  ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+  ImGui::TextWrapped("Draws range rings, 30-deg radials, and cardinal range labels for the active radial product; hides for non-radial products.");
+  ImGui::PopStyleColor();
+}
+
+void wg_App::drawGridLegendControls(float propAvail, float ctrlW)
+{
+  float op = std::clamp(myLatLonGridPrefs.colorA / 255.0f, 0.1f, 1.0f);
+  ImGui::SetNextItemWidth(ctrlW);
+  if (ImGui::SliderFloat("Opacity##ov_llg_op", &op, 0.1f, 1.0f, "%.2f")) {
+    myLatLonGridPrefs.colorA = static_cast<unsigned char>(std::clamp(op * 255.0f, 25.0f, 255.0f));
+  }
+  const float compactW = std::min(140.0f * myUiMetrics.textScale, std::max(80.0f, propAvail * 0.36f));
+  static const char* kLlgModes[] = { "Equal Divisions", "Degree Step" };
+  myLatLonGridPrefs.spacingMode = std::clamp(myLatLonGridPrefs.spacingMode, 0, 1);
+  ImGui::SetNextItemWidth(ctrlW);
+  ImGui::Combo("Spacing##ov_llg_mode", &myLatLonGridPrefs.spacingMode, kLlgModes, 2);
+
+  ImGui::SetNextItemWidth(compactW);
+  if (myLatLonGridPrefs.spacingMode == 0) {
+    int div = std::clamp(myLatLonGridPrefs.divisions, 1, 40);
+    if (ImGui::InputInt("Grid Divisions##ov_llg_div", &div, 1, 5)) {
+      myLatLonGridPrefs.divisions = std::clamp(div, 1, 40);
+    }
+  } else {
+    float step = std::clamp(myLatLonGridPrefs.stepDeg, 0.05f, 30.0f);
+    if (ImGui::InputFloat("Grid Step (deg)##ov_llg_step", &step, 0.25f, 1.0f, "%.2f")) {
+      myLatLonGridPrefs.stepDeg = std::clamp(step, 0.05f, 30.0f);
+    }
+  }
+
+  int lineW = myLatLonGridPrefs.lineSize;
+  ImGui::SetNextItemWidth(compactW);
+  if (ImGui::InputInt("Line Thickness##ov_llg_lw", &lineW, 1, 1)) {
+    myLatLonGridPrefs.lineSize = std::clamp(lineW, 1, 5);
+  }
+
+  float llgCol[3] = {
+    myLatLonGridPrefs.colorR / 255.0f,
+    myLatLonGridPrefs.colorG / 255.0f,
+    myLatLonGridPrefs.colorB / 255.0f
+  };
+  ImGui::SetNextItemWidth(ctrlW);
+  if (ImGui::ColorEdit3("Line Color##ov_llg_col", llgCol)) {
+    myLatLonGridPrefs.colorR = static_cast<unsigned char>(std::clamp(llgCol[0] * 255.0f, 0.0f, 255.0f));
+    myLatLonGridPrefs.colorG = static_cast<unsigned char>(std::clamp(llgCol[1] * 255.0f, 0.0f, 255.0f));
+    myLatLonGridPrefs.colorB = static_cast<unsigned char>(std::clamp(llgCol[2] * 255.0f, 0.0f, 255.0f));
+  }
+
+  ImGui::Checkbox("Show Lat/Lon Labels##ov_llg_lbl", &myLatLonGridPrefs.showLabels);
+  ImGui::SameLine();
+  if (ImGui::Button("Reset Defaults##ov_llg")) {
+    myLatLonGridPrefs = LatLonGridPrefs{};
+  }
+  ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+  ImGui::TextWrapped("Draws a lat/lon grid and border over the active LatLonGrid product; hides for non-grid products.");
+  ImGui::PopStyleColor();
+}
+
 void wg_App::drawFeaturesMapsSubTab(DisplayPane& pane)
 {
-  const int totalMaps = kNumBuiltinMaps + static_cast<int>(pane.shapefiles.size());
+  normalizeOverlayStack(pane);
+  const int totalMaps = static_cast<int>(pane.overlays.size());
   pane.selectedOverlayIdx = std::clamp(pane.selectedOverlayIdx, 0, totalMaps - 1);
 
-  auto getMapVis = [&](int idx) -> bool {
-    if (idx == 0) return pane.baseMap.visible;
-    const int shpIdx = idx - kNumBuiltinMaps;
-    if (shpIdx >= 0 && shpIdx < static_cast<int>(pane.shapefiles.size())) {
-      return pane.shapefiles[shpIdx].visible;
+  auto overlayLabel = [&](const WorldOverlayLayer& ov) -> std::string {
+    switch (ov.kind) {
+      case MapLayerKind::PolarLegend: return "Polar Legend";
+      case MapLayerKind::GridLegend:  return "Grid Legend";
+      case MapLayerKind::Products:    return "Products";
+      case MapLayerKind::BaseMap:     return "Base Map";
+      case MapLayerKind::Shapefile:
+        return ov.shapefile.name.empty() ? std::string("Map") : ov.shapefile.name;
     }
-    return false;
-  };
-
-  auto setMapVis = [&](int idx, bool v) {
-    if (idx == 0) {
-      pane.baseMap.visible = v;
-    } else {
-      const int shpIdx = idx - kNumBuiltinMaps;
-      if (shpIdx >= 0 && shpIdx < static_cast<int>(pane.shapefiles.size())) {
-        pane.shapefiles[shpIdx].visible = v;
-      }
-    }
-  };
-
-  auto mapLabel = [&](int idx) -> std::string {
-    if (idx == 0) return "Base Map";
-    const int shpIdx = idx - kNumBuiltinMaps;
-    if (shpIdx >= 0 && shpIdx < static_cast<int>(pane.shapefiles.size())) {
-      return pane.shapefiles[shpIdx].name;
-    }
-    return "Map";
+    return "Overlay";
   };
 
   const ImGuiStyle& st = ImGui::GetStyle();
   const float availW = ImGui::GetContentRegionAvail().x;
   const float listW = std::min(myUiMetrics.overlayListW, std::max(140.0f, availW * 0.44f));
-  const float btnRowH = myUiMetrics.frameH + st.ItemSpacing.y;
+  const float btnRowsH = (myUiMetrics.frameH + st.ItemSpacing.y) * 2.0f;
 
-  // Left: Map list (On | Map) + compact Add/Delete bar below
+  // Left: Ordered Overlay stack (top = drawn on top, Base Map locked at bottom)
   ImGui::BeginChild("##maps_left", ImVec2(listW, 0.0f), false);
-  ImGui::BeginChild("##maps_list", ImVec2(0.0f, -btnRowH), true);
+  ImGui::BeginChild("##maps_list", ImVec2(0.0f, -btnRowsH), true);
+  int pendingDragFrom = -1;
+  int pendingDragTo = -1;
   if (ImGui::BeginTable("##maps_tbl", 2,
                         ImGuiTableFlags_RowBg | ImGuiTableFlags_Borders | ImGuiTableFlags_ScrollY)) {
     const float onColW = ImGui::GetFrameHeight() + st.CellPadding.x * 2.0f + 4.0f;
     ImGui::TableSetupScrollFreeze(0, 1);
     ImGui::TableSetupColumn("On", ImGuiTableColumnFlags_WidthFixed, onColW);
-    ImGui::TableSetupColumn("Map", ImGuiTableColumnFlags_WidthStretch);
+    ImGui::TableSetupColumn("Overlay", ImGuiTableColumnFlags_WidthStretch);
     ImGui::TableHeadersRow();
 
     int focusedRow = -1;
     for (int i = 0; i < totalMaps; ++i) {
+      auto& ov = pane.overlays[static_cast<size_t>(i)];
       ImGui::TableNextRow();
-      ImGui::PushID(i);
-      ImGui::TableSetColumnIndex(0);
-      bool mapVis = getMapVis(i);
-      if (ImGui::Checkbox("##mp_on", &mapVis)) {
-        setMapVis(i, mapVis);
+      if (ov.kind == MapLayerKind::Products) {
+        ImVec4 accent = ImGui::GetStyleColorVec4(ImGuiCol_Header);
+        accent.w *= 0.35f;
+        ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg0, ImGui::GetColorU32(accent));
       }
-      if (ImGui::IsItemFocused()) focusedRow = i;
+      ImGui::PushID(i);
+
+      ImGui::TableSetColumnIndex(0);
+      if (ov.kind == MapLayerKind::Products) {
+        const float txtW = ImGui::CalcTextSize("-").x;
+        const float cellW = ImGui::GetContentRegionAvail().x;
+        if (cellW > txtW) {
+          ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (cellW - txtW) * 0.5f);
+        }
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextDisabled("-");
+      } else {
+        bool vis = false;
+        switch (ov.kind) {
+          case MapLayerKind::BaseMap:     vis = pane.baseMap.visible; break;
+          case MapLayerKind::PolarLegend: vis = pane.showLegend; break;
+          case MapLayerKind::GridLegend:  vis = pane.showLatLonGrid; break;
+          case MapLayerKind::Shapefile:   vis = ov.shapefile.visible; break;
+          case MapLayerKind::Products:    break;
+        }
+        if (ImGui::Checkbox("##mp_on", &vis)) {
+          switch (ov.kind) {
+            case MapLayerKind::BaseMap:     pane.baseMap.visible = vis; break;
+            case MapLayerKind::PolarLegend: pane.showLegend = vis; break;
+            case MapLayerKind::GridLegend:  pane.showLatLonGrid = vis; break;
+            case MapLayerKind::Shapefile:   ov.shapefile.visible = vis; break;
+            case MapLayerKind::Products:    break;
+          }
+        }
+        if (ImGui::IsItemFocused()) focusedRow = i;
+      }
+
       ImGui::TableSetColumnIndex(1);
       const bool isSel = (i == pane.selectedOverlayIdx);
-      const std::string lbl = mapLabel(i);
+      const std::string lbl = overlayLabel(ov);
       if (ImGui::Selectable(lbl.c_str(), isSel)) {
         pane.selectedOverlayIdx = i;
       }
       if (isSel) ImGui::SetItemDefaultFocus();
       if (ImGui::IsItemFocused()) focusedRow = i;
+      if (ov.kind == MapLayerKind::BaseMap && ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("Base Map is locked at the bottom of the render stack.");
+      }
+
+      if (ov.kind != MapLayerKind::BaseMap) {
+        if (ImGui::BeginDragDropSource(ImGuiDragDropFlags_SourceAllowNullID)) {
+          ImGui::SetDragDropPayload("RGUI_OVERLAY_ROW", &i, sizeof(int));
+          ImGui::TextUnformatted(lbl.c_str());
+          ImGui::EndDragDropSource();
+        }
+        if (ImGui::BeginDragDropTarget()) {
+          if (const ImGuiPayload* payload = ImGui::AcceptDragDropPayload("RGUI_OVERLAY_ROW")) {
+            if (payload->DataSize == sizeof(int)) {
+              pendingDragFrom = *static_cast<const int*>(payload->Data);
+              pendingDragTo = i;
+            }
+          }
+          ImGui::EndDragDropTarget();
+        }
+      }
+
       ImGui::PopID();
     }
     if (focusedRow >= 0 &&
@@ -1684,114 +1807,191 @@ void wg_App::drawFeaturesMapsSubTab(DisplayPane& pane)
   }
   ImGui::EndChild();
 
-  int selIdx = pane.selectedOverlayIdx;
-  bool selIsShapefile = (selIdx >= kNumBuiltinMaps);
+  if (pendingDragFrom >= 0 && pendingDragTo >= 0) {
+    if (moveOverlayRow(pane, pendingDragFrom, pendingDragTo)) {
+      myOverlayTableFocusedRow = -1;
+    }
+  }
+
+  int selIdx = std::clamp(pane.selectedOverlayIdx, 0, static_cast<int>(pane.overlays.size()) - 1);
+  MapLayerKind selKind = pane.overlays[static_cast<size_t>(selIdx)].kind;
+  const bool selIsBaseMap = (selKind == MapLayerKind::BaseMap);
+  const bool selIsShapefile = (selKind == MapLayerKind::Shapefile);
+  const bool canMoveUp = !selIsBaseMap && (selIdx > 0);
+  const bool canMoveDown = !selIsBaseMap && (selIdx + 1 < static_cast<int>(pane.overlays.size()) - 1);
 
   const float halfBtnW = std::max(40.0f, (ImGui::GetContentRegionAvail().x - st.ItemSpacing.x) * 0.5f);
+  ImGui::BeginDisabled(!canMoveUp);
+  if (ImGui::Button("Up##ov", ImVec2(halfBtnW, 0.0f)) && canMoveUp) {
+    if (moveOverlayRow(pane, selIdx, selIdx - 1)) {
+      myOverlayTableFocusedRow = -1;
+      selIdx = pane.selectedOverlayIdx;
+    }
+  }
+  ImGui::EndDisabled();
+  ImGui::SameLine();
+  ImGui::BeginDisabled(!canMoveDown);
+  if (ImGui::Button("Down##ov", ImVec2(-1.0f, 0.0f)) && canMoveDown) {
+    if (moveOverlayRow(pane, selIdx, selIdx + 1)) {
+      myOverlayTableFocusedRow = -1;
+      selIdx = pane.selectedOverlayIdx;
+    }
+  }
+  ImGui::EndDisabled();
+
   if (ImGui::Button("Add Map...##ov", ImVec2(halfBtnW, 0.0f))) {
     myShowAddMapModal = true;
   }
   ImGui::SameLine();
   ImGui::BeginDisabled(!selIsShapefile);
   if (ImGui::Button("Delete##ov", ImVec2(-1.0f, 0.0f)) && selIsShapefile) {
-    const int shpIdx = selIdx - kNumBuiltinMaps;
-    pane.shapefiles.erase(pane.shapefiles.begin() + shpIdx);
-    const int nextTotal = kNumBuiltinMaps + static_cast<int>(pane.shapefiles.size());
-    pane.selectedOverlayIdx = std::clamp(selIdx, 0, nextTotal - 1);
+    pane.overlays.erase(pane.overlays.begin() + selIdx);
+    normalizeOverlayStack(pane);
+    myOverlayTableFocusedRow = -1;
     selIdx = pane.selectedOverlayIdx;
-    selIsShapefile = (selIdx >= kNumBuiltinMaps);
+    selKind = pane.overlays[static_cast<size_t>(selIdx)].kind;
   }
   ImGui::EndDisabled();
   ImGui::EndChild();
 
   ImGui::SameLine();
 
-  // Right: Selected map properties
+  // Right: Selected overlay properties
+  auto& selOv = pane.overlays[static_cast<size_t>(selIdx)];
   ImGui::BeginChild("##maps_props", ImVec2(0.0f, 0.0f), true);
-  ImGui::Text("Map: %s", mapLabel(selIdx).c_str());
+  ImGui::Text("Overlay: %s", overlayLabel(selOv).c_str());
   ImGui::Separator();
 
   const float propAvail = ImGui::GetContentRegionAvail().x;
   const float ctrlW = std::min(220.0f * myUiMetrics.textScale, std::max(110.0f, propAvail * 0.56f));
 
-  if (selIdx == 0) {
-    const char* curBaseLabel = pane.baseMap.name.empty() ? "Earth" : pane.baseMap.name.c_str();
-    ImGui::SetNextItemWidth(ctrlW);
-    if (ImGui::BeginCombo("Surface", curBaseLabel)) {
-      for (const auto& mc : myMapCatalog) {
-        if (mc.type != "earth") continue;
-        const bool sel = (pane.baseMap.url == mc.resolvedPath);
-        if (ImGui::Selectable(mc.name.c_str(), sel)) {
-          pane.baseMap.name = mc.name;
-          pane.baseMap.url = mc.resolvedPath;
+  switch (selOv.kind) {
+    case MapLayerKind::PolarLegend:
+      drawPolarLegendControls(propAvail, ctrlW);
+      break;
+
+    case MapLayerKind::GridLegend:
+      drawGridLegendControls(propAvail, ctrlW);
+      break;
+
+    case MapLayerKind::Products: {
+      ImGui::TextWrapped("Active data products render at this position in the stack. Move this slot or other overlays Up/Down to draw overlays above or below products.");
+      ImGui::Spacing();
+      int visCount = 0;
+      std::string prodSummary;
+      for (size_t pi = 0; pi < pane.products.size(); ++pi) {
+        if (!shouldProductShow(pane, pi)) continue;
+        ++visCount;
+        if (visCount <= 4) {
+          if (!prodSummary.empty()) prodSummary += ", ";
+          prodSummary += myData.getShortName(pane.products[pi].productName);
         }
-        if (sel) ImGui::SetItemDefaultFocus();
       }
-      ImGui::EndCombo();
-    }
-
-    float ebPct = std::clamp(myDisplayPrefs.earthBrightness, 0.15f, 1.0f) * 100.0f;
-    ImGui::SetNextItemWidth(ctrlW);
-    if (ImGui::SliderFloat("Brightness", &ebPct, 15.0f, 100.0f, "%.0f%%")) {
-      myDisplayPrefs.earthBrightness = std::clamp(ebPct / 100.0f, 0.15f, 1.0f);
-    }
-
-    static constexpr float kEarthPresets[] = { 1.00f, 0.60f, 0.35f };
-    ImGui::AlignTextToFramePadding();
-    ImGui::TextUnformatted("Presets:");
-    for (size_t i = 0; i < sizeof(kEarthPresets) / sizeof(kEarthPresets[0]); ++i) {
-      char visLbl[16];
-      char pLbl[32];
-      std::snprintf(visLbl, sizeof(visLbl), "%.0f%%", kEarthPresets[i] * 100.0f);
-      std::snprintf(pLbl, sizeof(pLbl), "%s##earth_br_%zu", visLbl, i);
-      ImGui::SameLine();
-      const bool active = std::abs(myDisplayPrefs.earthBrightness - kEarthPresets[i]) < 0.02f;
-      ImGui::PushStyleColor(ImGuiCol_Button,
-                            ImGui::GetStyleColorVec4(active ? ImGuiCol_TabSelected : ImGuiCol_Tab));
-      ImGui::PushStyleColor(ImGuiCol_ButtonHovered,
-                            ImGui::GetStyleColorVec4(ImGuiCol_TabHovered));
-      if (ImGui::Button(pLbl)) {
-        myDisplayPrefs.earthBrightness = kEarthPresets[i];
+      if (pane.products.empty()) {
+        ImGui::TextDisabled("No products loaded in this window.");
+      } else {
+        if (visCount > 4) prodSummary += ", ...";
+        ImGui::TextWrapped("Loaded products: %zu (%d visible%s%s)",
+                           pane.products.size(), visCount,
+                           prodSummary.empty() ? "" : ": ",
+                           prodSummary.c_str());
       }
-      ImGui::PopStyleColor(2);
+      ImGui::Spacing();
+      if (ImGui::Button("Go to Products Tab##ov_goto_prod")) {
+        myControlTab = 0;
+      }
+      ImGui::Spacing();
+      ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+      ImGui::TextWrapped("Note: Map and legend text labels always draw on top for readability.");
+      ImGui::PopStyleColor();
+      break;
     }
 
-    float bgCol[3] = {
-      myDisplayPrefs.bgColorR / 255.0f,
-      myDisplayPrefs.bgColorG / 255.0f,
-      myDisplayPrefs.bgColorB / 255.0f
-    };
-    ImGui::SetNextItemWidth(ctrlW);
-    if (ImGui::ColorEdit3("Backdrop", bgCol)) {
-      myDisplayPrefs.bgColorR = static_cast<unsigned char>(std::clamp(bgCol[0] * 255.0f, 0.0f, 255.0f));
-      myDisplayPrefs.bgColorG = static_cast<unsigned char>(std::clamp(bgCol[1] * 255.0f, 0.0f, 255.0f));
-      myDisplayPrefs.bgColorB = static_cast<unsigned char>(std::clamp(bgCol[2] * 255.0f, 0.0f, 255.0f));
-    }
-    if (ImGui::IsItemHovered()) {
-      ImGui::SetTooltip("Viewport backdrop color shown when Base Map is hidden or off-limb.");
+    case MapLayerKind::BaseMap: {
+      const char* curBaseLabel = pane.baseMap.name.empty() ? "Earth" : pane.baseMap.name.c_str();
+      ImGui::SetNextItemWidth(ctrlW);
+      if (ImGui::BeginCombo("Surface", curBaseLabel)) {
+        for (const auto& mc : myMapCatalog) {
+          if (mc.type != "earth") continue;
+          const bool sel = (pane.baseMap.url == mc.resolvedPath);
+          if (ImGui::Selectable(mc.name.c_str(), sel)) {
+            pane.baseMap.name = mc.name;
+            pane.baseMap.url = mc.resolvedPath;
+          }
+          if (sel) ImGui::SetItemDefaultFocus();
+        }
+        ImGui::EndCombo();
+      }
+
+      float ebPct = std::clamp(myDisplayPrefs.earthBrightness, 0.15f, 1.0f) * 100.0f;
+      ImGui::SetNextItemWidth(ctrlW);
+      if (ImGui::SliderFloat("Brightness", &ebPct, 15.0f, 100.0f, "%.0f%%")) {
+        myDisplayPrefs.earthBrightness = std::clamp(ebPct / 100.0f, 0.15f, 1.0f);
+      }
+
+      static constexpr float kEarthPresets[] = { 1.00f, 0.60f, 0.35f };
+      ImGui::AlignTextToFramePadding();
+      ImGui::TextUnformatted("Presets:");
+      for (size_t i = 0; i < sizeof(kEarthPresets) / sizeof(kEarthPresets[0]); ++i) {
+        char visLbl[16];
+        char pLbl[32];
+        std::snprintf(visLbl, sizeof(visLbl), "%.0f%%", kEarthPresets[i] * 100.0f);
+        std::snprintf(pLbl, sizeof(pLbl), "%s##earth_br_%zu", visLbl, i);
+        ImGui::SameLine();
+        const bool active = std::abs(myDisplayPrefs.earthBrightness - kEarthPresets[i]) < 0.02f;
+        ImGui::PushStyleColor(ImGuiCol_Button,
+                              ImGui::GetStyleColorVec4(active ? ImGuiCol_TabSelected : ImGuiCol_Tab));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered,
+                              ImGui::GetStyleColorVec4(ImGuiCol_TabHovered));
+        if (ImGui::Button(pLbl)) {
+          myDisplayPrefs.earthBrightness = kEarthPresets[i];
+        }
+        ImGui::PopStyleColor(2);
+      }
+
+      float bgCol[3] = {
+        myDisplayPrefs.bgColorR / 255.0f,
+        myDisplayPrefs.bgColorG / 255.0f,
+        myDisplayPrefs.bgColorB / 255.0f
+      };
+      ImGui::SetNextItemWidth(ctrlW);
+      if (ImGui::ColorEdit3("Backdrop", bgCol)) {
+        myDisplayPrefs.bgColorR = static_cast<unsigned char>(std::clamp(bgCol[0] * 255.0f, 0.0f, 255.0f));
+        myDisplayPrefs.bgColorG = static_cast<unsigned char>(std::clamp(bgCol[1] * 255.0f, 0.0f, 255.0f));
+        myDisplayPrefs.bgColorB = static_cast<unsigned char>(std::clamp(bgCol[2] * 255.0f, 0.0f, 255.0f));
+      }
+      if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("Viewport backdrop color shown when Base Map is hidden or off-limb.");
+      }
+
+      ImGui::Checkbox("Space Backdrop (Stars & Glow)", &myDisplayPrefs.showSpaceBackdrop);
+      if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("In 3D view, renders a twinkling starfield and subtle atmospheric limb glow around Earth.");
+      }
+      ImGui::Checkbox("Orbiting Satellites", &myDisplayPrefs.showSpaceSatellites);
+      if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("In 3D view when zoomed out, renders orbiting weather satellites with glowing orbital tracks and beacons.");
+      }
+
+      if (ImGui::Button("Reset Defaults##earth")) {
+        const DisplayPrefs defD;
+        myDisplayPrefs.earthBrightness = defD.earthBrightness;
+        myDisplayPrefs.bgColorR = defD.bgColorR;
+        myDisplayPrefs.bgColorG = defD.bgColorG;
+        myDisplayPrefs.bgColorB = defD.bgColorB;
+        myDisplayPrefs.showSpaceBackdrop = defD.showSpaceBackdrop;
+        myDisplayPrefs.showSpaceSatellites = defD.showSpaceSatellites;
+      }
+      ImGui::Spacing();
+      ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+      ImGui::TextWrapped("Base Map is locked at the bottom of the render stack.");
+      ImGui::PopStyleColor();
+      break;
     }
 
-    ImGui::Checkbox("Space Backdrop (Stars & Glow)", &myDisplayPrefs.showSpaceBackdrop);
-    if (ImGui::IsItemHovered()) {
-      ImGui::SetTooltip("In 3D view, renders a twinkling starfield and subtle atmospheric limb glow around Earth.");
-    }
-    ImGui::Checkbox("Orbiting Satellites", &myDisplayPrefs.showSpaceSatellites);
-    if (ImGui::IsItemHovered()) {
-      ImGui::SetTooltip("In 3D view when zoomed out, renders orbiting weather satellites with glowing orbital tracks and beacons.");
-    }
-
-    if (ImGui::Button("Reset Defaults##earth")) {
-      const DisplayPrefs defD;
-      myDisplayPrefs.earthBrightness = defD.earthBrightness;
-      myDisplayPrefs.bgColorR = defD.bgColorR;
-      myDisplayPrefs.bgColorG = defD.bgColorG;
-      myDisplayPrefs.bgColorB = defD.bgColorB;
-      myDisplayPrefs.showSpaceBackdrop = defD.showSpaceBackdrop;
-      myDisplayPrefs.showSpaceSatellites = defD.showSpaceSatellites;
-    }
-  } else if (selIsShapefile) {
-    auto& ov = pane.shapefiles[selIdx - kNumBuiltinMaps];
-    drawShapefileOverlayControls(ov, ctrlW, "ctrl_map", true);
+    case MapLayerKind::Shapefile:
+      drawShapefileOverlayControls(selOv.shapefile, ctrlW, "ctrl_map", true);
+      break;
   }
   ImGui::EndChild();
 }

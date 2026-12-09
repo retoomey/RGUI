@@ -556,7 +556,6 @@ void wg_App::loadFromPrefs()
     pane.showLoopBar = pw.showLoopBar;
     pane.showReadout = pw.showReadout;
     pane.showStatusText = pw.showStatusText;
-    pane.statusTextOpacity = std::clamp(pw.statusTextOpacity, 0.1f, 1.0f);
     pane.showLegend = pw.showLegend;
     pane.showLatLonGrid = pw.showLatLonGrid;
     pane.slice.showVerticalSlice = pw.showVerticalSlice;
@@ -582,6 +581,8 @@ void wg_App::loadFromPrefs()
     pane.baseMap.name = "Earth";
     pane.baseMap.url.clear();
     pane.baseMap.visible = pw.showEarth;
+
+    std::vector<ShapefileOverlay> loadedShps;
     for (const auto& pm : pw.maps) {
       if (isEarthUrl(pm.url) || pm.name == "Earth") {
         pane.baseMap.name = pm.name.empty() ? "Earth" : pm.name;
@@ -600,7 +601,7 @@ void wg_App::loadFromPrefs()
         ov.opacity = std::clamp(pm.opacity, 0.1f, 1.0f);
         ov.labelField = pm.labelField;
         ov.showLabels = pm.showLabels;
-        pane.shapefiles.push_back(std::move(ov));
+        loadedShps.push_back(std::move(ov));
       }
     }
 
@@ -617,7 +618,59 @@ void wg_App::loadFromPrefs()
         }
       }
     }
-    const int maxMapIdx = kNumBuiltinMaps + static_cast<int>(pane.shapefiles.size()) - 1;
+
+    if (!pw.overlayOrder.empty()) {
+      bool usedPolar = false;
+      bool usedGrid = false;
+      bool usedProducts = false;
+      std::vector<bool> usedShp(loadedShps.size(), false);
+
+      for (const std::string& tok : pw.overlayOrder) {
+        if (tok == "polar_legend" && !usedPolar) {
+          pane.overlays.push_back({ MapLayerKind::PolarLegend, {} });
+          usedPolar = true;
+        } else if (tok == "grid_legend" && !usedGrid) {
+          pane.overlays.push_back({ MapLayerKind::GridLegend, {} });
+          usedGrid = true;
+        } else if (tok == "products" && !usedProducts) {
+          pane.overlays.push_back({ MapLayerKind::Products, {} });
+          usedProducts = true;
+        } else if (tok == "base_map") {
+          // Base Map is always appended at the bottom by normalizeOverlayStack
+        } else if (tok.rfind("shp:", 0) == 0 && tok.size() > 4) {
+          const char* p = tok.c_str() + 4;
+          char* endp = nullptr;
+          long idx = std::strtol(p, &endp, 10);
+          if (endp != p && *endp == '\0' && idx >= 0 &&
+              static_cast<size_t>(idx) < loadedShps.size() && !usedShp[static_cast<size_t>(idx)]) {
+            pane.overlays.push_back({ MapLayerKind::Shapefile, loadedShps[static_cast<size_t>(idx)] });
+            usedShp[static_cast<size_t>(idx)] = true;
+          }
+        }
+      }
+
+      std::vector<WorldOverlayLayer> unusedLayers;
+      for (size_t i = loadedShps.size(); i-- > 0;) {
+        if (!usedShp[i]) {
+          unusedLayers.push_back({ MapLayerKind::Shapefile, loadedShps[i] });
+        }
+      }
+      if (!unusedLayers.empty()) {
+        auto prodIt = std::find_if(pane.overlays.begin(), pane.overlays.end(),
+                                   [](const WorldOverlayLayer& l) { return l.kind == MapLayerKind::Products; });
+        pane.overlays.insert(prodIt, unusedLayers.begin(), unusedLayers.end());
+      }
+    } else {
+      pane.overlays.push_back({ MapLayerKind::PolarLegend, {} });
+      pane.overlays.push_back({ MapLayerKind::GridLegend, {} });
+      for (auto it = loadedShps.rbegin(); it != loadedShps.rend(); ++it) {
+        pane.overlays.push_back({ MapLayerKind::Shapefile, *it });
+      }
+      pane.overlays.push_back({ MapLayerKind::Products, {} });
+    }
+
+    normalizeOverlayStack(pane);
+    const int maxMapIdx = static_cast<int>(pane.overlays.size()) - 1;
     pane.selectedOverlayIdx = std::clamp(pw.selectedOverlayIdx, 0, maxMapIdx);
 
     RgTime maxProdTime;
@@ -745,7 +798,6 @@ PrefState wg_App::buildPrefState() const
     pw.showLoopBar = pane.showLoopBar;
     pw.showReadout = pane.showReadout;
     pw.showStatusText = pane.showStatusText;
-    pw.statusTextOpacity = std::clamp(pane.statusTextOpacity, 0.1f, 1.0f);
     pw.showLegend = pane.showLegend;
     pw.showLatLonGrid = pane.showLatLonGrid;
     pw.selectedOverlayIdx = pane.selectedOverlayIdx;
@@ -770,7 +822,15 @@ PrefState wg_App::buildPrefState() const
       earthMap.visible = pane.baseMap.visible;
       pw.maps.push_back(std::move(earthMap));
     }
-    for (const auto& m : pane.shapefiles) {
+
+    // Store shapefiles back-to-front in pw.maps for legacy compatibility, and
+    // record top-to-bottom stack indices in pw.overlayOrder.
+    std::vector<int> shpSaveIdx(pane.overlays.size(), -1);
+    int nextShpIdx = 0;
+    for (size_t i = pane.overlays.size(); i-- > 0;) {
+      if (pane.overlays[i].kind != MapLayerKind::Shapefile) continue;
+      const auto& m = pane.overlays[i].shapefile;
+      shpSaveIdx[i] = nextShpIdx++;
       PrefMapObject pm;
       pm.name = m.name;
       pm.url = m.url;
@@ -784,6 +844,17 @@ PrefState wg_App::buildPrefState() const
       pm.labelField = m.labelField;
       pm.showLabels = m.showLabels;
       pw.maps.push_back(std::move(pm));
+    }
+    for (size_t i = 0; i < pane.overlays.size(); ++i) {
+      switch (pane.overlays[i].kind) {
+        case MapLayerKind::PolarLegend: pw.overlayOrder.push_back("polar_legend"); break;
+        case MapLayerKind::GridLegend:  pw.overlayOrder.push_back("grid_legend"); break;
+        case MapLayerKind::Products:    pw.overlayOrder.push_back("products"); break;
+        case MapLayerKind::BaseMap:     pw.overlayOrder.push_back("base_map"); break;
+        case MapLayerKind::Shapefile:
+          pw.overlayOrder.push_back("shp:" + std::to_string(shpSaveIdx[i]));
+          break;
+      }
     }
     int savedIdx = -1;
     for (size_t pi = 0; pi < pane.products.size(); ++pi) {
@@ -1109,6 +1180,99 @@ std::string wg_App::paneWindowTitle(const DisplayPane& pane)
   return title;
 }
 
+void wg_App::normalizeOverlayStack(DisplayPane& pane)
+{
+  std::vector<WorldOverlayLayer> clean;
+  clean.reserve(pane.overlays.size() + 4);
+  bool hasPolar = false;
+  bool hasGrid = false;
+  bool hasProducts = false;
+
+  for (auto& ov : pane.overlays) {
+    switch (ov.kind) {
+      case MapLayerKind::PolarLegend:
+        if (!hasPolar) {
+          clean.push_back({ MapLayerKind::PolarLegend, {} });
+          hasPolar = true;
+        }
+        break;
+      case MapLayerKind::GridLegend:
+        if (!hasGrid) {
+          clean.push_back({ MapLayerKind::GridLegend, {} });
+          hasGrid = true;
+        }
+        break;
+      case MapLayerKind::Products:
+        if (!hasProducts) {
+          clean.push_back({ MapLayerKind::Products, {} });
+          hasProducts = true;
+        }
+        break;
+      case MapLayerKind::Shapefile:
+        clean.push_back(std::move(ov));
+        break;
+      case MapLayerKind::BaseMap:
+        // Base Map is always locked at the bottom
+        break;
+    }
+  }
+
+  if (!hasPolar) {
+    clean.insert(clean.begin(), WorldOverlayLayer{ MapLayerKind::PolarLegend, {} });
+  }
+  if (!hasGrid) {
+    auto polarIt = std::find_if(clean.begin(), clean.end(),
+                                [](const WorldOverlayLayer& l) { return l.kind == MapLayerKind::PolarLegend; });
+    auto insIt = (polarIt != clean.end()) ? std::next(polarIt) : clean.begin();
+    clean.insert(insIt, WorldOverlayLayer{ MapLayerKind::GridLegend, {} });
+  }
+  if (!hasProducts) {
+    clean.push_back(WorldOverlayLayer{ MapLayerKind::Products, {} });
+  }
+  clean.push_back(WorldOverlayLayer{ MapLayerKind::BaseMap, {} });
+
+  pane.overlays = std::move(clean);
+  pane.selectedOverlayIdx = std::clamp(pane.selectedOverlayIdx, 0,
+                                       static_cast<int>(pane.overlays.size()) - 1);
+}
+
+int wg_App::insertNewShapefileOverlay(DisplayPane& pane, ShapefileOverlay ov)
+{
+  normalizeOverlayStack(pane);
+  size_t ins = 0;
+  while (ins + 1 < pane.overlays.size() &&
+         (pane.overlays[ins].kind == MapLayerKind::PolarLegend ||
+          pane.overlays[ins].kind == MapLayerKind::GridLegend)) {
+    ++ins;
+  }
+  pane.overlays.insert(pane.overlays.begin() + static_cast<ptrdiff_t>(ins),
+                       WorldOverlayLayer{ MapLayerKind::Shapefile, std::move(ov) });
+  pane.selectedOverlayIdx = static_cast<int>(ins);
+  return pane.selectedOverlayIdx;
+}
+
+bool wg_App::moveOverlayRow(DisplayPane& pane, int fromIdx, int toIdx)
+{
+  normalizeOverlayStack(pane);
+  const int movableCount = static_cast<int>(pane.overlays.size()) - 1; // excludes locked Base Map
+  if (fromIdx < 0 || fromIdx >= movableCount ||
+      toIdx < 0 || toIdx >= movableCount ||
+      fromIdx == toIdx) {
+    return false;
+  }
+  if (fromIdx < toIdx) {
+    std::rotate(pane.overlays.begin() + fromIdx,
+                pane.overlays.begin() + fromIdx + 1,
+                pane.overlays.begin() + toIdx + 1);
+  } else {
+    std::rotate(pane.overlays.begin() + toIdx,
+                pane.overlays.begin() + fromIdx,
+                pane.overlays.begin() + fromIdx + 1);
+  }
+  pane.selectedOverlayIdx = toIdx;
+  return true;
+}
+
 void wg_App::addNewPane(bool copyFromPrimary)
 {
   DisplayPane pane;
@@ -1122,8 +1286,10 @@ void wg_App::addNewPane(bool copyFromPrimary)
     const DisplayPane* src = &myPanes[0];
     pane.camera = src->camera;
     pane.baseMap = src->baseMap;
-    pane.shapefiles = src->shapefiles;
-    pane.selectedOverlayIdx = src->selectedOverlayIdx;
+    pane.overlays = src->overlays;
+    normalizeOverlayStack(pane);
+    pane.selectedOverlayIdx = std::clamp(src->selectedOverlayIdx, 0,
+                                         static_cast<int>(pane.overlays.size()) - 1);
     pane.selectedProductIdx = -1;
     pane.showColorKey = src->showColorKey;
     pane.show2DTable = src->show2DTable;
@@ -1138,7 +1304,6 @@ void wg_App::addNewPane(bool copyFromPrimary)
     pane.showLoopBar = src->showLoopBar;
     pane.showReadout = src->showReadout;
     pane.showStatusText = src->showStatusText;
-    pane.statusTextOpacity = src->statusTextOpacity;
     pane.showLegend = src->showLegend;
     pane.showLatLonGrid = src->showLatLonGrid;
     pane.flatProjection = src->flatProjection;
@@ -1173,6 +1338,7 @@ void wg_App::addNewPane(bool copyFromPrimary)
         break;
       }
     }
+    normalizeOverlayStack(pane);
     pane.selectedOverlayIdx = 0;
   }
 
@@ -1630,7 +1796,7 @@ void wg_App::handleSDLEvent(const SDL_Event& ev)
   } else if (key == SDLK_r) {
     setPaneShowReadout(*pane, !pane->showReadout);
   } else if (key == SDLK_KP_5) {
-    setPaneFlatProjection(*pane, true);
+    setPaneFlatProjection(*pane, !pane->flatProjection);
   } else if (key == SDLK_KP_PLUS) {
     pane->camera.zoomWheel(1.0);
     syncOtherCameras(*pane);
@@ -1858,10 +2024,30 @@ void wg_App::renderOffscreenPanes()
     if (!pane.baseMap.url.empty()) {
       rp.maps.push_back({ pane.baseMap.url, true, pane.baseMap.visible, 1.0f, 1.0f, 1.0f, 1.0f, 1 });
     }
-    for (const auto& ml : pane.shapefiles) {
-      rp.maps.push_back({ ml.url, false, ml.visible, ml.r, ml.g, ml.b,
-                          std::clamp(ml.opacity, 0.1f, 1.0f),
-                          std::clamp(ml.lineWidth, 1, 5) });
+    normalizeOverlayStack(pane);
+    for (auto it = pane.overlays.rbegin(); it != pane.overlays.rend(); ++it) {
+      switch (it->kind) {
+        case MapLayerKind::BaseMap:
+          break;
+        case MapLayerKind::Products:
+          rp.overlaySteps.push_back({ RenderOverlayKind::Products, 0 });
+          break;
+        case MapLayerKind::PolarLegend:
+          rp.overlaySteps.push_back({ RenderOverlayKind::PolarLegend, 0 });
+          break;
+        case MapLayerKind::GridLegend:
+          rp.overlaySteps.push_back({ RenderOverlayKind::GridLegend, 0 });
+          break;
+        case MapLayerKind::Shapefile: {
+          const auto& ml = it->shapefile;
+          const size_t mapIdx = rp.maps.size();
+          rp.maps.push_back({ ml.url, false, ml.visible, ml.r, ml.g, ml.b,
+                              std::clamp(ml.opacity, 0.1f, 1.0f),
+                              std::clamp(ml.lineWidth, 1, 5) });
+          rp.overlaySteps.push_back({ RenderOverlayKind::Shapefile, mapIdx });
+          break;
+        }
+      }
     }
 
     if (pane.show2DTable && pane.showTableTracker && pane.table2D.hasVisibleRange) {
@@ -1891,6 +2077,7 @@ void wg_App::renderOffscreenPanes()
       capRp.bgColor[1] = rp.bgColor[1];
       capRp.bgColor[2] = rp.bgColor[2];
       capRp.maps = rp.maps;
+      capRp.overlaySteps = rp.overlaySteps;
       if (pane.slice.cappiGpu.valid) {
         RenderSliceLayer sl;
         sl.gpu = &pane.slice.cappiGpu;
@@ -1929,6 +2116,7 @@ void wg_App::renderOffscreenPanes()
         ppiRp.products = rp.products;
       }
       ppiRp.maps = rp.maps;
+      ppiRp.overlaySteps = rp.overlaySteps;
       ppiRp.legendGridGapKm = rp.legendGridGapKm;
       ppiRp.legendLineSize = rp.legendLineSize;
       std::memcpy(ppiRp.legendColor, rp.legendColor, sizeof(ppiRp.legendColor));
@@ -2084,7 +2272,7 @@ bool wg_App::saveCameraBookmark(const DisplayPane& pane, const std::string& rawN
     if (myCameraBookmarks[i].name == name) {
       myCameraBookmarks[i] = std::move(bm);
       selectCameraBookmark(static_cast<int>(i));
-      myStatusMessage = "Updated camera view '" + name + "'";
+      myStatusMessage = "Updated camera waypoint '" + name + "'";
       myStatusIsError = false;
       myStatusMessageTimer = 3.0f;
       return true;
@@ -2093,7 +2281,7 @@ bool wg_App::saveCameraBookmark(const DisplayPane& pane, const std::string& rawN
 
   myCameraBookmarks.push_back(std::move(bm));
   selectCameraBookmark(static_cast<int>(myCameraBookmarks.size()) - 1);
-  myStatusMessage = "Added camera view '" + name + "'";
+  myStatusMessage = "Added camera waypoint '" + name + "'";
   myStatusIsError = false;
   myStatusMessageTimer = 3.0f;
   return true;
@@ -2108,7 +2296,7 @@ bool wg_App::removeCameraBookmark(int idx)
     ? -1
     : std::min(idx, static_cast<int>(myCameraBookmarks.size()) - 1);
   selectCameraBookmark(nextIdx);
-  myStatusMessage = "Removed camera view '" + removedName + "'";
+  myStatusMessage = "Removed camera waypoint '" + removedName + "'";
   myStatusIsError = false;
   myStatusMessageTimer = 3.0f;
   return true;

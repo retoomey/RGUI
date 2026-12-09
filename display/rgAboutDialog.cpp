@@ -795,13 +795,13 @@ void wg_AboutDialog::draw(const AboutRuntimeStats& stats)
 {
   mySysInfo.configLocation = stats.configLocation;
   if (myRequestOpen) {
-    ImGui::OpenPopup("About WG");
+    ImGui::OpenPopup("About RGUI");
     ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
     myRequestOpen = false;
   }
 
   bool modalOpen = true;
-  if (ImGui::BeginPopupModal("About WG", &modalOpen, ImGuiWindowFlags_AlwaysAutoResize)) {
+  if (ImGui::BeginPopupModal("About RGUI", &modalOpen, ImGuiWindowFlags_AlwaysAutoResize)) {
     myIsOpen = true;
     querySysInfoIfNeeded();
 

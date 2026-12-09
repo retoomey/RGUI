@@ -445,9 +445,9 @@ void wg_App::drawModals()
     ImGui::EndPopup();
   }
 
-  // Add Map Overlay Modal
+  // Add Map Modal
   if (myShowAddMapModal) {
-    ImGui::OpenPopup("Add Map Overlay");
+    ImGui::OpenPopup("Add Map");
     myShowAddMapModal = false;
   }
   {
@@ -456,7 +456,7 @@ void wg_App::drawModals()
     ImGui::SetNextWindowSize(ImVec2(modalW, modalH), ImGuiCond_Appearing);
     ImGui::SetNextWindowPos(vp->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
   }
-  if (ImGui::BeginPopupModal("Add Map Overlay", nullptr, ImGuiWindowFlags_NoCollapse)) {
+  if (ImGui::BeginPopupModal("Add Map", nullptr, ImGuiWindowFlags_NoCollapse)) {
     DisplayPane* pane = activePane();
 
     auto commitDraftOverlay = [&]() {
@@ -466,8 +466,7 @@ void wg_App::drawModals()
       ov.visible = true;
       ov.lineWidth = std::clamp(ov.lineWidth, 1, 5);
       ov.opacity = std::clamp(ov.opacity, 0.1f, 1.0f);
-      pane->shapefiles.push_back(std::move(ov));
-      pane->selectedOverlayIdx = kNumBuiltinMaps + static_cast<int>(pane->shapefiles.size()) - 1;
+      insertNewShapefileOverlay(*pane, std::move(ov));
       ImGui::CloseCurrentPopup();
     };
 
@@ -734,14 +733,24 @@ void wg_App::drawModals()
     ImGui::OpenPopup("Delete this window?");
     myShowDeletePaneConfirm = false;
   }
-  if (ImGui::BeginPopupModal("Delete this window?", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
-    std::string targetTitle = "this window";
-    for (const auto& p : myPanes) {
-      if (p.id == myDeletePaneId) {
-        targetTitle = p.title;
-        break;
-      }
+  const DisplayPane* deleteTargetPane = nullptr;
+  for (const auto& p : myPanes) {
+    if (p.id == myDeletePaneId) {
+      deleteTargetPane = &p;
+      break;
     }
+  }
+  ImVec2 deleteCenter = vp->GetCenter();
+  if (deleteTargetPane &&
+      deleteTargetPane->lastContentMax.x > deleteTargetPane->lastContentMin.x &&
+      deleteTargetPane->lastContentMax.y > deleteTargetPane->lastContentMin.y) {
+    deleteCenter = ImVec2(
+      0.5f * (deleteTargetPane->lastContentMin.x + deleteTargetPane->lastContentMax.x),
+      0.5f * (deleteTargetPane->lastContentMin.y + deleteTargetPane->lastContentMax.y));
+  }
+  ImGui::SetNextWindowPos(deleteCenter, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+  if (ImGui::BeginPopupModal("Delete this window?", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+    const std::string targetTitle = deleteTargetPane ? deleteTargetPane->title : std::string("this window");
     ImGui::Text("Delete window '%s'?", targetTitle.c_str());
     ImGui::Spacing();
     if (ImGui::Button("Delete", ImVec2(modalBtnW("Delete"), 0.0f))) {

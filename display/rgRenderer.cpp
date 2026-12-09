@@ -2197,30 +2197,6 @@ void wg_Renderer::renderPane(PaneFBO& fbo, const RenderPaneParams& params)
   const bool useDepth3D = (!params.flatProjection && params.depthIntersect3D);
   const sg_pipeline activeProdPip = useDepth3D ? myProdDepthPip : myProdPip;
 
-  // 2. Radar / Grid product layers
-  for (size_t pi = 0; pi < params.products.size(); ++pi) {
-    const auto& layer = params.products[pi];
-    const ProductGPU* pgpu = prodGpus[pi];
-    if (!pgpu || !pgpu->valid) continue;
-    if (pgpu->vbuf.id == SG_INVALID_ID || pgpu->ibuf.id == SG_INVALID_ID ||
-        pgpu->texView.id == SG_INVALID_ID || pgpu->indexCount <= 0) {
-      continue;
-    }
-
-    const bool isRadial = (layer.product->data.kind == RgProductData::Kind::Radial);
-    sg_apply_pipeline(activeProdPip);
-    sg_bindings bind = {};
-    bind.vertex_buffers[0] = pgpu->vbuf;
-    bind.index_buffer = pgpu->ibuf;
-    bind.views[0] = pgpu->texView;
-    bind.samplers[0] = isRadial ? myNearestWrapUSampler : myNearestClampSampler;
-    sg_apply_bindings(&bind);
-    sg_apply_uniforms(0, sg_range{&vsParams, sizeof(vsParams)});
-    FsTintParams tint = {{1.0f, 1.0f, 1.0f, layer.opacity}};
-    sg_apply_uniforms(1, sg_range{&tint, sizeof(tint)});
-    sg_draw(0, pgpu->indexCount, 1);
-  }
-
   auto drawSliceLayer = [&](const RenderSliceLayer& sl) {
     if (!sl.gpu || !sl.gpu->valid) return;
     if (sl.gpu->vbuf.id == SG_INVALID_ID || sl.gpu->ibuf.id == SG_INVALID_ID ||
@@ -2262,16 +2238,43 @@ void wg_Renderer::renderPane(PaneFBO& fbo, const RenderPaneParams& params)
     }
   };
 
-  // 2b. 3D CAPPI slices (drawn before maps so shapefiles stay crisp above CAPPI)
-  for (const auto& sl : params.cappiSlices) {
-    drawSliceLayer(sl);
-  }
+  auto drawProductsAndCappi = [&]() {
+    // Radar / Grid product layers
+    for (size_t pi = 0; pi < params.products.size(); ++pi) {
+      const auto& layer = params.products[pi];
+      const ProductGPU* pgpu = prodGpus[pi];
+      if (!pgpu || !pgpu->valid) continue;
+      if (pgpu->vbuf.id == SG_INVALID_ID || pgpu->ibuf.id == SG_INVALID_ID ||
+          pgpu->texView.id == SG_INVALID_ID || pgpu->indexCount <= 0) {
+        continue;
+      }
 
-  // 3. Shapefile maps + polar legends
-  for (size_t mi = 0; mi < params.maps.size(); ++mi) {
+      const bool isRadial = (layer.product->data.kind == RgProductData::Kind::Radial);
+      sg_apply_pipeline(activeProdPip);
+      sg_bindings bind = {};
+      bind.vertex_buffers[0] = pgpu->vbuf;
+      bind.index_buffer = pgpu->ibuf;
+      bind.views[0] = pgpu->texView;
+      bind.samplers[0] = isRadial ? myNearestWrapUSampler : myNearestClampSampler;
+      sg_apply_bindings(&bind);
+      sg_apply_uniforms(0, sg_range{&vsParams, sizeof(vsParams)});
+      FsTintParams tint = {{1.0f, 1.0f, 1.0f, layer.opacity}};
+      sg_apply_uniforms(1, sg_range{&tint, sizeof(tint)});
+      sg_draw(0, pgpu->indexCount, 1);
+    }
+
+    // 3D CAPPI slices (drawn with products so overlay stack order applies cleanly)
+    for (const auto& sl : params.cappiSlices) {
+      drawSliceLayer(sl);
+    }
+  };
+
+  auto drawShapefileAt = [&](size_t mi) {
+    if (mi >= params.maps.size() || mi >= shpGpus.size()) return;
     const auto& m = params.maps[mi];
+    if (m.isEarth || !m.visible) return;
     const ShapefileGPU* shp = shpGpus[mi];
-    if (!shp || !shp->valid) continue;
+    if (!shp || !shp->valid) return;
 
     const FsTintParams col = {{m.r, m.g, m.b, std::clamp(m.opacity, 0.0f, 1.0f)}};
     const int lw = std::clamp(m.lineWidth, 1, 5);
@@ -2320,35 +2323,65 @@ void wg_Renderer::renderPane(PaneFBO& fbo, const RenderPaneParams& params)
       sg_apply_uniforms(1, sg_range{&col, sizeof(col)});
       sg_draw(0, 6, shp->pointCount);
     }
-  }
+  };
 
-  for (size_t pi = 0; pi < params.products.size(); ++pi) {
-    const auto& layer = params.products[pi];
-    if (!layer.visible || !layer.legend) continue;
-    const ProductGPU* pgpu = prodGpus[pi];
-    if (!pgpu || !pgpu->valid || pgpu->legendVbuf.id == SG_INVALID_ID || pgpu->legendVertCount <= 0) {
-      continue;
+  auto drawLegends = [&](RgProductData::Kind targetKind) {
+    for (size_t pi = 0; pi < params.products.size(); ++pi) {
+      const auto& layer = params.products[pi];
+      if (!layer.visible || !layer.legend || !layer.product) continue;
+      if (layer.product->data.kind != targetKind) continue;
+      const ProductGPU* pgpu = prodGpus[pi];
+      if (!pgpu || !pgpu->valid || pgpu->legendVbuf.id == SG_INVALID_ID || pgpu->legendVertCount <= 0) {
+        continue;
+      }
+
+      const bool isLlg = (targetKind == RgProductData::Kind::LatLonGrid);
+      const int rawLw = isLlg ? params.llgGridLineSize : params.legendLineSize;
+      const float* legCol = isLlg ? params.llgGridColor : params.legendColor;
+
+      sg_apply_pipeline(myThickLinePip);
+      sg_bindings bind = {};
+      bind.vertex_buffers[0] = pgpu->legendVbuf;
+      sg_apply_bindings(&bind);
+      VsThickLineParams tlParams = {};
+      for (int k = 0; k < 16; ++k) tlParams.u_mvp[k] = vsParams.u_mvp[k];
+      const int lw = std::clamp(rawLw, 1, 5);
+      tlParams.u_line_params[0] = static_cast<float>(std::max(1, params.width));
+      tlParams.u_line_params[1] = static_cast<float>(std::max(1, params.height));
+      tlParams.u_line_params[2] = (lw <= 1) ? 1.25f : static_cast<float>(lw);
+      tlParams.u_line_params[3] = 0.0f;
+      sg_apply_uniforms(0, sg_range{&tlParams, sizeof(tlParams)});
+      FsTintParams col = {{legCol[0], legCol[1], legCol[2], legCol[3]}};
+      sg_apply_uniforms(1, sg_range{&col, sizeof(col)});
+      sg_draw(0, pgpu->legendVertCount, 1);
     }
+  };
 
-    const bool isLlg = (layer.product && layer.product->data.kind == RgProductData::Kind::LatLonGrid);
-    const int rawLw = isLlg ? params.llgGridLineSize : params.legendLineSize;
-    const float* legCol = isLlg ? params.llgGridColor : params.legendColor;
-
-    sg_apply_pipeline(myThickLinePip);
-    sg_bindings bind = {};
-    bind.vertex_buffers[0] = pgpu->legendVbuf;
-    sg_apply_bindings(&bind);
-    VsThickLineParams tlParams = {};
-    for (int k = 0; k < 16; ++k) tlParams.u_mvp[k] = vsParams.u_mvp[k];
-    const int lw = std::clamp(rawLw, 1, 5);
-    tlParams.u_line_params[0] = static_cast<float>(std::max(1, params.width));
-    tlParams.u_line_params[1] = static_cast<float>(std::max(1, params.height));
-    tlParams.u_line_params[2] = (lw <= 1) ? 1.25f : static_cast<float>(lw);
-    tlParams.u_line_params[3] = 0.0f;
-    sg_apply_uniforms(0, sg_range{&tlParams, sizeof(tlParams)});
-    FsTintParams col = {{legCol[0], legCol[1], legCol[2], legCol[3]}};
-    sg_apply_uniforms(1, sg_range{&col, sizeof(col)});
-    sg_draw(0, pgpu->legendVertCount, 1);
+  // 2 & 3. Ordered world-space stack (products, CAPPI slices, shapefiles, polar/grid legends)
+  if (params.overlaySteps.empty()) {
+    drawProductsAndCappi();
+    for (size_t mi = 0; mi < params.maps.size(); ++mi) {
+      drawShapefileAt(mi);
+    }
+    drawLegends(RgProductData::Kind::LatLonGrid);
+    drawLegends(RgProductData::Kind::Radial);
+  } else {
+    for (const auto& step : params.overlaySteps) {
+      switch (step.kind) {
+        case RenderOverlayKind::Products:
+          drawProductsAndCappi();
+          break;
+        case RenderOverlayKind::Shapefile:
+          drawShapefileAt(step.mapIndex);
+          break;
+        case RenderOverlayKind::PolarLegend:
+          drawLegends(RgProductData::Kind::Radial);
+          break;
+        case RenderOverlayKind::GridLegend:
+          drawLegends(RgProductData::Kind::LatLonGrid);
+          break;
+      }
+    }
   }
 
   // 3b. 3D Vertical Slice curtains

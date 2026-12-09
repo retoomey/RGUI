@@ -66,7 +66,6 @@ struct PrefWindow
   bool showStatusText = true;
   bool showLegend = false;
   bool showLatLonGrid = false;
-  float statusTextOpacity = 1.0f;
   int selectedOverlayIdx = 0;
   bool showVerticalSlice = false;
   bool showCappiView = false;
@@ -83,6 +82,7 @@ struct PrefWindow
   std::string slicePinnedProduct;
   int selectedProductIdx = -1;
   std::vector<PrefMapObject> maps;
+  std::vector<std::string> overlayOrder;
   std::vector<PrefProductObject> products;
 };
 
@@ -288,7 +288,8 @@ struct ReadoutPrefs
   unsigned char crosshairR = 255;// readout/crosshair-color
   unsigned char crosshairG = 255;
   unsigned char crosshairB = 255;
-  float boxBgOpacity = 0.70f;    // readout/box-bg-opacity (0.20..1.0)
+  float boxBgOpacity = 0.20f;    // readout/box-bg-opacity (0.20..1.0; shared with Status Text)
+  int placement = 0;             // readout/placement (0=Follow Cursor, 1=Top-Left, 2=Top-Right, 3=Bottom-Left, 4=Bottom-Right)
 };
 
 struct PrefCameraBookmark

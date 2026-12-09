@@ -66,7 +66,7 @@ public:
     ThemeInterface = 0,
     MapViewport,
     Toolbar,
-    CursorReadout,
+    Readout,
     StatusText,
     WindowsNav,
     WindowSync,

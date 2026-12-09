@@ -22,6 +22,7 @@ enum class IconId : int
   NavDown,
   NavBase,
   VSlice,
+  Table2D,
   ProdNavLeft,
   ProdNavSync,
   ProdNavRight,

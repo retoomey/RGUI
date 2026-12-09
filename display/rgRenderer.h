@@ -50,6 +50,20 @@ struct RenderMapLayer
   int lineWidth = 1;
 };
 
+enum class RenderOverlayKind : int
+{
+  Shapefile = 0,
+  Products = 1,
+  PolarLegend = 2,
+  GridLegend = 3
+};
+
+struct RenderOverlayStep
+{
+  RenderOverlayKind kind = RenderOverlayKind::Shapefile;
+  size_t mapIndex = 0;
+};
+
 struct SliceMeshData
 {
   std::vector<float> posUvVerts;           // 5 floats per vertex: x, y, z, u, v
@@ -99,6 +113,7 @@ struct RenderPaneParams
   std::vector<RenderSliceLayer> cappiSlices;
   std::vector<RenderSliceLayer> vsliceSlices;
   std::vector<RenderMapLayer> maps;
+  std::vector<RenderOverlayStep> overlaySteps; // back-to-front draw order; empty = default order
   std::vector<Vec3d> tableOutline;
   float stipplePhasePx = 0.0f;
   float tableOutlineOpacity = 1.0f;

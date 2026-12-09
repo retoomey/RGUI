@@ -89,6 +89,21 @@ struct ShapefileOverlay
   bool showLabels = false;
 };
 
+enum class MapLayerKind : int
+{
+  PolarLegend = 0,
+  GridLegend = 1,
+  Products = 2,
+  Shapefile = 3,
+  BaseMap = 4
+};
+
+struct WorldOverlayLayer
+{
+  MapLayerKind kind = MapLayerKind::Shapefile;
+  ShapefileOverlay shapefile;
+};
+
 enum class TableTrackMode : int
 {
   Mouse = 0,
@@ -183,7 +198,7 @@ struct DisplayPane
   int selectedProductIdx = -1;
 
   BaseMapState baseMap;
-  std::vector<ShapefileOverlay> shapefiles;
+  std::vector<WorldOverlayLayer> overlays;
   int selectedOverlayIdx = 0;
   PaneSliceState slice;
 
@@ -197,7 +212,6 @@ struct DisplayPane
   bool showLoopBar = false;
   bool showReadout = true;
   bool showStatusText = true;
-  float statusTextOpacity = 1.0f;
   bool showLegend = false;
   bool showLatLonGrid = false;
   bool flatProjection = false;
@@ -408,7 +422,8 @@ private:
 
   void drawPaneFloatingReadout(const DisplayPane& pane, ImDrawList* dl,
                                const ImVec2& imgPos, const ImVec2& imgSize,
-                               double aspect, const ReadoutPoint3D& targetPt);
+                               double aspect, const ReadoutPoint3D& targetPt,
+                               float bottomRightInsetY = 0.0f);
   void drawSingleSampleFloatingReadout(ImDrawList* dl, const ImVec2& clipMin, const ImVec2& clipMax,
                                        const ImVec2& screenPt, const char* prefix,
                                        const ReadoutPoint3D& pt, const ProductReadoutSample& sample);
@@ -440,6 +455,11 @@ private:
   void drawFeaturesToolsSubTab(DisplayPane& pane);
   void drawFeaturesHudSubTab(DisplayPane& pane);
   void drawFeaturesMapsSubTab(DisplayPane& pane);
+  void drawPolarLegendControls(float propAvail, float ctrlW);
+  void drawGridLegendControls(float propAvail, float ctrlW);
+  static void normalizeOverlayStack(DisplayPane& pane);
+  static int insertNewShapefileOverlay(DisplayPane& pane, ShapefileOverlay ov);
+  static bool moveOverlayRow(DisplayPane& pane, int fromIdx, int toIdx);
   void drawShapefileOverlayControls(ShapefileOverlay& ov, float ctrlW,
                                     const char* idPrefix, bool showSourceLine,
                                     bool allowPrefetch = true);
@@ -544,8 +564,7 @@ private:
   int myLastFocusedPaneId = -1;
 
   int myControlTab = 0; // 0=Products, 1=Features, 2=Sources, 3=Camera
-  static constexpr int kNumBuiltinMaps = 1; // index 0 = Base Map, 1..N = shapefiles
-  int myFeaturesSubTab = 0; // 0=Tools, 1=HUD, 2=Maps
+  int myFeaturesSubTab = 0; // 0=Tools, 1=HUD, 2=Maps/Overlays
   int mySelectedViewIdx = 0;
   int mySelectedOverlayItemIdx = 0;
   int myProdTableFocusedPaneId = -1;

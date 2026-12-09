@@ -62,7 +62,8 @@ void drawReadoutBoxAndCrosshair(ImDrawList* dl,
                                 const ImVec2& screenPt,
                                 const std::vector<ReadoutRow>& rows,
                                 const ReadoutPoint3D& targetPt,
-                                const ReadoutPrefs& prefs)
+                                const ReadoutPrefs& prefs,
+                                float bottomRightInsetY = 0.0f)
 {
   dl->PushClipRect(clipMin, clipMax, true);
 
@@ -95,6 +96,37 @@ void drawReadoutBoxAndCrosshair(ImDrawList* dl,
   const float vpRight = clipMax.x - 4.0f;
   const float vpBottom = clipMax.y - 4.0f;
 
+  auto computeBoxOrigin = [&](float bw, float bh, float& outX, float& outY) {
+    const int mode = std::clamp(prefs.placement, 0, 4);
+    constexpr float kCornerPad = 6.0f;
+    switch (mode) {
+      case 1: // Top-Left
+        outX = clipMin.x + kCornerPad;
+        outY = clipMin.y + kCornerPad;
+        break;
+      case 2: // Top-Right
+        outX = clipMax.x - kCornerPad - bw;
+        outY = clipMin.y + kCornerPad;
+        break;
+      case 3: // Bottom-Left
+        outX = clipMin.x + kCornerPad;
+        outY = clipMax.y - kCornerPad - bh;
+        break;
+      case 4: // Bottom-Right
+        outX = clipMax.x - kCornerPad - bw;
+        outY = clipMax.y - kCornerPad - std::max(0.0f, bottomRightInsetY) - bh;
+        break;
+      default: // 0: Follow Cursor
+        outX = cx + kOffset;
+        outY = cy + kOffset;
+        break;
+    }
+    const float maxX = std::max(vpLeft, vpRight - bw);
+    const float maxY = std::max(vpTop, vpBottom - bh);
+    outX = std::clamp(outX, vpLeft, maxX);
+    outY = std::clamp(outY, vpTop, maxY);
+  };
+
   if (!rows.empty()) {
     float curY = 0.0f;
     float maxW = 0.0f;
@@ -115,12 +147,9 @@ void drawReadoutBoxAndCrosshair(ImDrawList* dl,
     }
     const float totalH = std::max(0.0f, curY - kRowGap);
 
-    float boxX = cx + kOffset;
-    float boxY = cy + kOffset;
-    if (boxX + maxW > vpRight) boxX = vpRight - maxW;
-    if (boxX < vpLeft) boxX = vpLeft;
-    if (boxY + totalH > vpBottom) boxY = vpBottom - totalH;
-    if (boxY < vpTop) boxY = vpTop;
+    float boxX = 0.0f;
+    float boxY = 0.0f;
+    computeBoxOrigin(maxW, totalH, boxX, boxY);
 
     float y = boxY;
     lastHeader.clear();
@@ -170,12 +199,9 @@ void drawReadoutBoxAndCrosshair(ImDrawList* dl,
     const ImVec2 tSz = ImGui::CalcTextSize(buf);
     const float w = tSz.x + 2.0f * kPad;
     const float h = tSz.y + 2.0f * kPad;
-    float boxX = cx + kOffset;
-    float boxY = cy + kOffset;
-    if (boxX + w > vpRight) boxX = vpRight - w;
-    if (boxX < vpLeft) boxX = vpLeft;
-    if (boxY + h > vpBottom) boxY = vpBottom - h;
-    if (boxY < vpTop) boxY = vpTop;
+    float boxX = 0.0f;
+    float boxY = 0.0f;
+    computeBoxOrigin(w, h, boxX, boxY);
     dl->AddRectFilled(ImVec2(boxX, boxY), ImVec2(boxX + w, boxY + h), boxBgCol);
     dl->AddText(ImVec2(boxX + kPad, boxY + kPad), IM_COL32(255, 255, 255, 255), buf);
   }
@@ -205,12 +231,13 @@ void wg_App::drawSingleSampleFloatingReadout(ImDrawList* dl, const ImVec2& clipM
     suffix += " " + sample.shortProductName;
     rows.push_back({std::move(header), sample.valueText, std::move(suffix), sample.backColor});
   }
-  drawReadoutBoxAndCrosshair(dl, clipMin, clipMax, screenPt, rows, pt, myReadoutPrefs);
+  drawReadoutBoxAndCrosshair(dl, clipMin, clipMax, screenPt, rows, pt, myReadoutPrefs, 0.0f);
 }
 
 void wg_App::drawPaneFloatingReadout(const DisplayPane& pane, ImDrawList* dl,
                                      const ImVec2& imgPos, const ImVec2& imgSize,
-                                     double aspect, const ReadoutPoint3D& targetPt)
+                                     double aspect, const ReadoutPoint3D& targetPt,
+                                     float bottomRightInsetY)
 {
   if (!dl || !targetPt.valid) return;
 
@@ -312,7 +339,8 @@ void wg_App::drawPaneFloatingReadout(const DisplayPane& pane, ImDrawList* dl,
   }
 
   const ImVec2 imgMax(imgPos.x + imgSize.x, imgPos.y + imgSize.y);
-  drawReadoutBoxAndCrosshair(dl, imgPos, imgMax, screenPt, rows, targetPt, myReadoutPrefs);
+  drawReadoutBoxAndCrosshair(dl, imgPos, imgMax, screenPt, rows, targetPt, myReadoutPrefs,
+                             bottomRightInsetY);
 }
 
 } // namespace w2sdl

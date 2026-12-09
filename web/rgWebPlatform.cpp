@@ -258,6 +258,7 @@ RgJsonValue prefsToJson(const PrefState& state)
     j.set("crosshairG", RgJsonValue::integer(state.readout.crosshairG));
     j.set("crosshairB", RgJsonValue::integer(state.readout.crosshairB));
     j.set("boxBgOpacity", RgJsonValue::number(std::clamp(state.readout.boxBgOpacity, 0.20f, 1.0f)));
+    j.set("placement", RgJsonValue::integer(std::clamp(state.readout.placement, 0, 4)));
     root.set("readout", std::move(j));
   }
 
@@ -288,10 +289,16 @@ RgJsonValue prefsToJson(const PrefState& state)
       jw.set("showLoopBar", RgJsonValue::boolean(w.showLoopBar));
       jw.set("showReadout", RgJsonValue::boolean(w.showReadout));
       jw.set("showStatusText", RgJsonValue::boolean(w.showStatusText));
-      jw.set("statusTextOpacity", RgJsonValue::number(std::clamp(w.statusTextOpacity, 0.1f, 1.0f)));
       jw.set("showLegend", RgJsonValue::boolean(w.showLegend));
       jw.set("showLatLonGrid", RgJsonValue::boolean(w.showLatLonGrid));
       jw.set("selectedOverlayIdx", RgJsonValue::integer(std::max(0, w.selectedOverlayIdx)));
+      if (!w.overlayOrder.empty()) {
+        RgJsonValue ord = RgJsonValue::array();
+        for (const auto& tok : w.overlayOrder) {
+          ord.pushBack(RgJsonValue::string(tok));
+        }
+        jw.set("overlayOrder", std::move(ord));
+      }
       jw.set("showVerticalSlice", RgJsonValue::boolean(w.showVerticalSlice));
       jw.set("showCappiView", RgJsonValue::boolean(w.showCappiView));
       jw.set("showPpiView", RgJsonValue::boolean(w.showPpiView));
@@ -544,6 +551,7 @@ bool prefsFromJson(const RgJsonValue& root, PrefState& out)
     out.readout.crosshairB = static_cast<unsigned char>(std::clamp(j.get("crosshairB").asInt(out.readout.crosshairB), 0, 255));
     out.readout.boxBgOpacity = std::clamp(
       static_cast<float>(j.get("boxBgOpacity").asDouble(out.readout.boxBgOpacity)), 0.20f, 1.0f);
+    out.readout.placement = std::clamp(j.get("placement").asInt(out.readout.placement), 0, 4);
   }
 
   if (root.get("windows").isArray()) {
@@ -578,11 +586,15 @@ bool prefsFromJson(const RgJsonValue& root, PrefState& out)
       w.showLoopBar = jw.get("showLoopBar").asBool(w.showLoopBar);
       w.showReadout = jw.get("showReadout").asBool(w.showReadout);
       w.showStatusText = jw.get("showStatusText").asBool(w.showStatusText);
-      w.statusTextOpacity = std::clamp(
-        static_cast<float>(jw.get("statusTextOpacity").asDouble(w.statusTextOpacity)), 0.1f, 1.0f);
       w.showLegend = jw.get("showLegend").asBool(w.showLegend);
       w.showLatLonGrid = jw.get("showLatLonGrid").asBool(w.showLatLonGrid);
       w.selectedOverlayIdx = std::max(0, jw.get("selectedOverlayIdx").asInt(w.selectedOverlayIdx));
+      if (jw.get("overlayOrder").isArray()) {
+        for (const auto& jt : jw.get("overlayOrder").asArray()) {
+          std::string tok = jt.asString("");
+          if (!tok.empty()) w.overlayOrder.push_back(std::move(tok));
+        }
+      }
       w.showVerticalSlice = jw.get("showVerticalSlice").asBool(w.showVerticalSlice);
       w.showCappiView = jw.get("showCappiView").asBool(w.showCappiView);
       w.showPpiView = jw.get("showPpiView").asBool(w.showPpiView);

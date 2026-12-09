@@ -545,6 +545,35 @@ const char* kVSliceXpm[] = {
   "                "
 };
 
+// 2D tracking grid table with highlighted center tracked cell
+const char* kTable2DXpm[] = {
+  "16 16 8 1",
+  " \tc None",
+  ".\tc #FFFFFF",
+  "g\tc #8FA8C8",
+  "+\tc #4FA3E3",
+  "@\tc #62C462",
+  "#\tc #F2C94C",
+  "$\tc #EB5757",
+  "%\tc #1A2433",
+  "                ",
+  " .............. ",
+  " .+++g@@@@g###. ",
+  " .+++g@@@@g###. ",
+  " .+++g@@@@g###. ",
+  " .ggg......ggg. ",
+  " .@@@.$$$$.@@@. ",
+  " .@@@.$%%$.@@@. ",
+  " .@@@.$%%$.@@@. ",
+  " .@@@.$$$$.@@@. ",
+  " .ggg......ggg. ",
+  " .+++g@@@@g###. ",
+  " .+++g@@@@g###. ",
+  " .+++g@@@@g###. ",
+  " .............. ",
+  "                "
+};
+
 uint32_t parseHexByte(const char* p)
 {
   char buf[3] = { p[0], p[1], '\0' };
@@ -621,6 +650,7 @@ const char* const* iconXpmFor(IconId id)
     case IconId::NavDown:          return kNavDownXpm;
     case IconId::NavBase:          return kNavBaseXpm;
     case IconId::VSlice:           return kVSliceXpm;
+    case IconId::Table2D:          return kTable2DXpm;
     case IconId::ProdNavLeft:      return kProdNavLeftXpm;
     case IconId::ProdNavSync:      return kProdNavSyncXpm;
     case IconId::ProdNavRight:     return kProdNavRightXpm;

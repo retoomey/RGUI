@@ -337,6 +337,7 @@ void wg_App::drawDockSpaceAndPanes()
     std::string localPrefix;
     ReadoutPoint3D localPt;
     ProductReadoutSample localSample;
+    float statusTextBottomInset = 0.0f;
   };
   std::vector<PaneReadoutFrame> readoutFrames;
   readoutFrames.reserve(myPanes.size());
@@ -898,8 +899,18 @@ void wg_App::drawDockSpaceAndPanes()
           }
         }
       }
-      // Shapefile DBF text overlays (decluttered in screen space)
-      drawMapLabelsOverlay(dl, pane.shapefiles, pane.camera, imgPos, imgSize, 250);
+      // Shapefile DBF text overlays (decluttered in screen space, top-to-bottom priority)
+      std::vector<ShapefileOverlay> labelShps;
+      labelShps.reserve(pane.overlays.size());
+      for (const auto& ov : pane.overlays) {
+        if (ov.kind == MapLayerKind::Shapefile &&
+            ov.shapefile.visible && ov.shapefile.showLabels &&
+            !ov.shapefile.labelField.empty()) {
+          labelShps.push_back(ov.shapefile);
+        }
+      }
+      drawMapLabelsOverlay(dl, labelShps, pane.camera, imgPos, imgSize, 250);
+      float statusTextReservedH = 0.0f;
       if (pane.showStatusText) {
         const bool isSnapshotFrame = myPendingSnapshot.active && myPendingSnapshot.paneId == pane.id;
         const std::string& rawPat = (isSnapshotFrame && myStatusTextPrefs.overrideSnapshot &&
@@ -936,16 +947,36 @@ void wg_App::drawDockSpaceAndPanes()
           if (!line.empty()) captionLines.push_back(std::move(line));
         }
 
-        const float lineStep = ImGui::GetFontSize() + 3.0f;
-        const unsigned int statusA = static_cast<unsigned int>(
-          std::lround(std::clamp(pane.statusTextOpacity, 0.1f, 1.0f) * 255.0f));
-        const ImU32 statusCol = IM_COL32(255, 255, 255, statusA);
-        for (size_t li = 0; li < captionLines.size(); ++li) {
-          const std::string& line = captionLines[captionLines.size() - 1 - li];
-          const ImVec2 cSz = ImGui::CalcTextSize(line.c_str());
-          const ImVec2 cPos(std::max(imgPos.x + 4.0f, imgPos.x + imgSize.x - cSz.x - 10.0f),
-                            imgPos.y + imgSize.y - cSz.y - 8.0f - static_cast<float>(li) * lineStep);
-          drawOutlinedText(dl, cPos, statusCol, line.c_str());
+        if (!captionLines.empty()) {
+          constexpr float kStPadX = 4.0f;
+          constexpr float kStPadY = 2.0f;
+          constexpr float kStRowGap = 1.0f;
+          constexpr float kStCornerPad = 6.0f;
+          const unsigned char bgA = static_cast<unsigned char>(
+            std::lround(std::clamp(myReadoutPrefs.boxBgOpacity, 0.20f, 1.0f) * 255.0f));
+          const ImU32 boxBgCol = IM_COL32(0, 0, 0, bgA);
+          const ImU32 textCol = IM_COL32(255, 255, 255, 255);
+
+          float curBottomY = imgPos.y + imgSize.y - kStCornerPad;
+          const float rightX = imgPos.x + imgSize.x - kStCornerPad;
+          const float minLeftX = imgPos.x + 4.0f;
+          float totalH = 0.0f;
+
+          for (size_t li = 0; li < captionLines.size(); ++li) {
+            const std::string& line = captionLines[captionLines.size() - 1 - li];
+            const ImVec2 cSz = ImGui::CalcTextSize(line.c_str());
+            const float boxW = cSz.x + 2.0f * kStPadX;
+            const float boxH = cSz.y + 2.0f * kStPadY;
+            const float boxX = std::max(minLeftX, rightX - boxW);
+            const float boxY = curBottomY - boxH;
+
+            dl->AddRectFilled(ImVec2(boxX, boxY), ImVec2(boxX + boxW, boxY + boxH), boxBgCol);
+            drawOutlinedText(dl, ImVec2(boxX + kStPadX, boxY + kStPadY), textCol, line.c_str());
+
+            curBottomY = boxY - kStRowGap;
+            totalH += boxH + (li > 0 ? kStRowGap : 0.0f);
+          }
+          statusTextReservedH = totalH + 4.0f;
         }
       }
 
@@ -1050,7 +1081,7 @@ void wg_App::drawDockSpaceAndPanes()
           i, dl, imgPos, imgSize, aspect, tableW, tableH, tableLoaded,
           hovered || vsHasLocalRo, anyCameraDrag, effCursor,
           vsHasLocalRo, vsLocalScreenPt, vsLocalClipMin, vsLocalClipMax,
-          vsLocalPrefix, vsLocalPt, vsLocalSample
+          vsLocalPrefix, vsLocalPt, vsLocalSample, statusTextReservedH
         });
       }
 
@@ -1300,7 +1331,8 @@ void wg_App::drawDockSpaceAndPanes()
       continue;
     }
 
-    drawPaneFloatingReadout(pane, rf.dl, rf.imgPos, rf.imgSize, rf.aspect, targetPt);
+    drawPaneFloatingReadout(pane, rf.dl, rf.imgPos, rf.imgSize, rf.aspect, targetPt,
+                            rf.statusTextBottomInset);
     if (rf.hasLocalReadout) {
       drawSingleSampleFloatingReadout(rf.dl, rf.localClipMin, rf.localClipMax,
                                       rf.localScreenPt, rf.localPrefix.c_str(),
