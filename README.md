@@ -117,6 +117,16 @@ Supported options:
 - `--dry-run`: Print the resolved CMake commands without executing them
 - `-h`, `--help`: Show usage information
 
+#### Optional Leaflet + ImGui Experiment (`RGUI_BUILD_LEAFLET_EXPERIMENT`)
+
+The legacy Emscripten Dear ImGui-over-Leaflet overlay experiment (moved from `RAPIO/programs/RESTserver`) is kept under `experiments/leaflet_imgui/` and is `OFF` by default. To build and install it into `<prefix>/share/rgui/leaflet_experiment/`:
+
+```bash
+./autogen_web.sh -DRGUI_BUILD_LEAFLET_EXPERIMENT=ON
+```
+
+It can be served alongside RAPIO tile endpoints using `rTileServer --root=<prefix>/share/rgui/leaflet_experiment`.
+
 ### Manual CMake Build
 
 If you prefer invoking CMake directly from the containing build directory:
