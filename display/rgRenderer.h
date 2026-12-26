@@ -103,6 +103,66 @@ struct RenderSliceLayer
   bool drawGroundBorder = false;
 };
 
+static constexpr int kMaxIsoSurfaces = 3;
+
+struct IsoMeshData
+{
+  std::vector<float> posNormVerts; // 6 floats per vertex: x, y, z, nx, ny, nz
+  std::vector<uint32_t> indices;
+};
+
+struct IsoSlotGPU
+{
+  sg_buffer vbuf = {0};
+  sg_buffer ibuf = {0};
+  int indexCount = 0;
+  uint64_t uploadedMeshGen = 0;
+  bool valid = false;
+};
+
+struct IsoGPU
+{
+  IsoSlotGPU slots[kMaxIsoSurfaces];
+  IsoSlotGPU chartSlots[kMaxIsoSurfaces];
+  sg_buffer boxVbuf = {0};
+  int boxVertCount = 0;
+  uint64_t uploadedBoxGen = 0;
+  sg_image floorImg = {0};
+  sg_view floorTexView = {0};
+  int floorW = 0;
+  int floorH = 0;
+  uint64_t uploadedFloorGen = 0;
+};
+
+struct RenderIsoSurface
+{
+  const IsoSlotGPU* gpu = nullptr;
+  float isoValue = 0.0f;
+  float color[4] = { 0.2f, 0.85f, 0.2f, 0.5f };
+};
+
+struct RenderIsoBox
+{
+  const IsoGPU* gpu = nullptr;
+  float color[4] = { 0.65f, 0.90f, 1.0f, 0.55f };
+};
+
+struct RenderIsoChartParams
+{
+  int width = 1;
+  int height = 1;
+  Mat4d vpMat;
+  Vec3d eyePos;
+  float hx = 1.0f;
+  float hy = 1.0f;
+  float hz = 0.8f;
+  bool lightTheme = false;
+  bool showGrid = true;
+  bool showFloorMap = true;
+  std::vector<RenderIsoSurface> surfaces;
+  const IsoGPU* floorGpu = nullptr;
+};
+
 struct RenderPaneParams
 {
   int width = 1;
@@ -120,6 +180,8 @@ struct RenderPaneParams
   std::vector<RenderProductLayer> products;
   std::vector<RenderSliceLayer> cappiSlices;
   std::vector<RenderSliceLayer> vsliceSlices;
+  std::vector<RenderIsoSurface> isoSurfaces;
+  RenderIsoBox isoBox;
   std::vector<RenderMapLayer> maps;
   std::vector<RenderOverlayStep> overlaySteps; // back-to-front draw order; empty = default order
   std::vector<Vec3d> tableOutline;
@@ -177,6 +239,11 @@ public:
                     const std::vector<uint8_t>& rgba, uint64_t texGen,
                     const SliceMeshData& mesh, uint64_t meshGen);
   void retireSliceGPU(SliceGPU& gpu);
+  void syncIsoSlotGPU(IsoSlotGPU& gpu, const IsoMeshData& mesh, uint64_t meshGen);
+  void syncIsoBoxGPU(IsoGPU& gpu, const std::vector<float>& boxLineVerts, uint64_t boxGen);
+  void syncIsoFloorGPU(IsoGPU& gpu, int w, int h, const std::vector<uint8_t>& rgba, uint64_t floorGen);
+  void retireIsoGPU(IsoGPU& gpu);
+  void renderIsoChart(PaneFBO& fbo, const RenderIsoChartParams& params);
   void retireAllProducts();
   void flushRetiredResources();
   sg_sampler nearestClampSampler() const { return myNearestClampSampler; }
@@ -213,6 +280,12 @@ private:
     float cx, cy, sizePx;
     float r, g, b;
     float phase, speed;
+  };
+
+  struct VertexPosNorm
+  {
+    float x, y, z;
+    float nx, ny, nz;
   };
 
   struct VertexPosNormCol
@@ -315,6 +388,18 @@ private:
 
   sg_shader myStippleShader = {0};
   sg_pipeline myStipplePip = {0};
+
+  // 3D Isosurface lit shader & pipelines (opaque + two-pass translucent)
+  sg_shader myIsoShader = {0};
+  sg_pipeline myIsoOpaquePip = {0};
+  sg_pipeline myIsoTransBackPip = {0};
+  sg_pipeline myIsoTransFrontPip = {0};
+  sg_pipeline myIsoChartFillPip = {0};
+  sg_buffer myIsoChartLineVbuf = {0};
+  sg_buffer myIsoChartFloorVbuf = {0};
+  sg_buffer myIsoChartFloorIbuf = {0};
+  sg_buffer myIsoChartFloorBgVbuf = {0};
+  static constexpr size_t kMaxIsoChartLineVerts = 1024;
 
   // Optional 3D Space Backdrop (twinkling stars, limb glow, orbiting satellites + tracks/beacons)
   sg_shader myStarShader = {0};

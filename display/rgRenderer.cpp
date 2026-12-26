@@ -54,6 +54,18 @@ struct FsOrbitParams
   float u_phase[4]; // satPhase, trailLen, dashCount, 0
 };
 
+struct VsIsoParams
+{
+  float u_mvp[16];
+};
+
+struct FsIsoParams
+{
+  float u_color[4];
+  float u_eye_pos[4]; // eye.x, eye.y, eye.z, fresnelBoost
+  float u_up_dir[4];  // xyz = custom up vector when w > 0.5, else spherical normalize(v_pos)
+};
+
 struct QuadCorner
 {
   float a;
@@ -364,6 +376,47 @@ void main() {
 }
 )";
 
+const char* kIsoVS = R"(#version 300 es
+precision highp float;
+uniform mat4 u_mvp;
+layout(location=0) in vec3 a_pos;
+layout(location=1) in vec3 a_norm;
+out vec3 v_pos;
+out vec3 v_norm;
+void main() {
+  v_pos = a_pos;
+  v_norm = a_norm;
+  gl_Position = u_mvp * vec4(a_pos, 1.0);
+}
+)";
+
+const char* kIsoFS = R"(#version 300 es
+precision highp float;
+uniform vec4 u_color;
+uniform vec4 u_eye_pos;
+uniform vec4 u_up_dir;
+in vec3 v_pos;
+in vec3 v_norm;
+out vec4 frag_color;
+void main() {
+  vec3 N = normalize(v_norm);
+  if (!gl_FrontFacing) N = -N;
+  vec3 V = normalize(u_eye_pos.xyz - v_pos);
+  vec3 U = (u_up_dir.w > 0.5) ? normalize(u_up_dir.xyz) : normalize(v_pos);
+  vec3 L = normalize(V + 0.35 * U);
+  float diff = max(dot(N, L), 0.0);
+  float hemi = 0.5 + 0.5 * dot(N, U);
+  vec3 H = normalize(L + V);
+  float spec = pow(max(dot(N, H), 0.0), 24.0) * 0.26;
+  vec3 col = u_color.rgb * (0.44 + 0.46 * diff + 0.22 * hemi) + vec3(spec);
+  col = min(col, vec3(1.0));
+  float ndv = clamp(abs(dot(N, V)), 0.0, 1.0);
+  float fresnel = pow(1.0 - ndv, 2.0);
+  float a = clamp(u_color.a + u_eye_pos.w * (1.0 - u_color.a) * fresnel, 0.0, 1.0);
+  frag_color = vec4(col, a);
+}
+)";
+
 #else
 
 const char* kTexVS = R"(#version 330
@@ -623,6 +676,45 @@ void main() {
 }
 )";
 
+const char* kIsoVS = R"(#version 330
+uniform mat4 u_mvp;
+layout(location=0) in vec3 a_pos;
+layout(location=1) in vec3 a_norm;
+out vec3 v_pos;
+out vec3 v_norm;
+void main() {
+  v_pos = a_pos;
+  v_norm = a_norm;
+  gl_Position = u_mvp * vec4(a_pos, 1.0);
+}
+)";
+
+const char* kIsoFS = R"(#version 330
+uniform vec4 u_color;
+uniform vec4 u_eye_pos;
+uniform vec4 u_up_dir;
+in vec3 v_pos;
+in vec3 v_norm;
+out vec4 frag_color;
+void main() {
+  vec3 N = normalize(v_norm);
+  if (!gl_FrontFacing) N = -N;
+  vec3 V = normalize(u_eye_pos.xyz - v_pos);
+  vec3 U = (u_up_dir.w > 0.5) ? normalize(u_up_dir.xyz) : normalize(v_pos);
+  vec3 L = normalize(V + 0.35 * U);
+  float diff = max(dot(N, L), 0.0);
+  float hemi = 0.5 + 0.5 * dot(N, U);
+  vec3 H = normalize(L + V);
+  float spec = pow(max(dot(N, H), 0.0), 24.0) * 0.26;
+  vec3 col = u_color.rgb * (0.44 + 0.46 * diff + 0.22 * hemi) + vec3(spec);
+  col = min(col, vec3(1.0));
+  float ndv = clamp(abs(dot(N, V)), 0.0, 1.0);
+  float fresnel = pow(1.0 - ndv, 2.0);
+  float a = clamp(u_color.a + u_eye_pos.w * (1.0 - u_color.a) * fresnel, 0.0, 1.0);
+  frag_color = vec4(col, a);
+}
+)";
+
 const char* kOrbitVS = R"(#version 330
 uniform mat4 u_mvp;
 layout(location=0) in vec3 a_pos;
@@ -822,6 +914,8 @@ bool wg_Renderer::init(IDataBackend* backend)
   lpd.colors[0].blend.enabled = true;
   lpd.colors[0].blend.src_factor_rgb = SG_BLENDFACTOR_SRC_ALPHA;
   lpd.colors[0].blend.dst_factor_rgb = SG_BLENDFACTOR_ONE_MINUS_SRC_ALPHA;
+  lpd.colors[0].blend.src_factor_alpha = SG_BLENDFACTOR_ONE;
+  lpd.colors[0].blend.dst_factor_alpha = SG_BLENDFACTOR_ONE_MINUS_SRC_ALPHA;
   lpd.sample_count = 1;
   lpd.label = "wg_line_pip";
   myLinePip = sg_make_pipeline(&lpd);
@@ -1011,6 +1105,109 @@ bool wg_Renderer::init(IDataBackend* backend)
   spd.label = "wg_stipple_pip";
   myStipplePip = sg_make_pipeline(&spd);
 
+  // 3D Isosurface lit shader & pipelines (opaque + two-pass translucent)
+  sg_shader_desc isosd = {};
+  isosd.vertex_func.source = kIsoVS;
+  isosd.fragment_func.source = kIsoFS;
+  isosd.attrs[0].glsl_name = "a_pos";
+  isosd.attrs[0].base_type = SG_SHADERATTRBASETYPE_FLOAT;
+  isosd.attrs[1].glsl_name = "a_norm";
+  isosd.attrs[1].base_type = SG_SHADERATTRBASETYPE_FLOAT;
+  isosd.uniform_blocks[0].stage = SG_SHADERSTAGE_VERTEX;
+  isosd.uniform_blocks[0].size = sizeof(VsIsoParams);
+  isosd.uniform_blocks[0].glsl_uniforms[0] = { SG_UNIFORMTYPE_MAT4, 1, "u_mvp" };
+  isosd.uniform_blocks[1].stage = SG_SHADERSTAGE_FRAGMENT;
+  isosd.uniform_blocks[1].size = sizeof(FsIsoParams);
+  isosd.uniform_blocks[1].glsl_uniforms[0] = { SG_UNIFORMTYPE_FLOAT4, 1, "u_color" };
+  isosd.uniform_blocks[1].glsl_uniforms[1] = { SG_UNIFORMTYPE_FLOAT4, 1, "u_eye_pos" };
+  isosd.uniform_blocks[1].glsl_uniforms[2] = { SG_UNIFORMTYPE_FLOAT4, 1, "u_up_dir" };
+  isosd.label = "wg_iso_shader";
+  myIsoShader = sg_make_shader(&isosd);
+
+  sg_pipeline_desc isopd = {};
+  isopd.shader = myIsoShader;
+  isopd.layout.buffers[0].stride = sizeof(VertexPosNorm);
+  isopd.layout.attrs[0].format = SG_VERTEXFORMAT_FLOAT3;
+  isopd.layout.attrs[0].offset = offsetof(VertexPosNorm, x);
+  isopd.layout.attrs[1].format = SG_VERTEXFORMAT_FLOAT3;
+  isopd.layout.attrs[1].offset = offsetof(VertexPosNorm, nx);
+  isopd.index_type = SG_INDEXTYPE_UINT32;
+  isopd.primitive_type = SG_PRIMITIVETYPE_TRIANGLES;
+  isopd.cull_mode = SG_CULLMODE_NONE;
+  isopd.depth.pixel_format = SG_PIXELFORMAT_DEPTH_STENCIL;
+  isopd.depth.compare = SG_COMPAREFUNC_LESS_EQUAL;
+  isopd.depth.write_enabled = true;
+  isopd.color_count = 1;
+  isopd.colors[0].pixel_format = SG_PIXELFORMAT_RGBA8;
+  isopd.colors[0].blend.enabled = false;
+  isopd.sample_count = 1;
+  isopd.label = "wg_iso_opaque_pip";
+  myIsoOpaquePip = sg_make_pipeline(&isopd);
+
+  isopd.cull_mode = SG_CULLMODE_FRONT;
+  isopd.depth.write_enabled = false;
+  isopd.colors[0].blend.enabled = true;
+  isopd.colors[0].blend.src_factor_rgb = SG_BLENDFACTOR_SRC_ALPHA;
+  isopd.colors[0].blend.dst_factor_rgb = SG_BLENDFACTOR_ONE_MINUS_SRC_ALPHA;
+  isopd.colors[0].blend.src_factor_alpha = SG_BLENDFACTOR_ONE;
+  isopd.colors[0].blend.dst_factor_alpha = SG_BLENDFACTOR_ONE_MINUS_SRC_ALPHA;
+  isopd.label = "wg_iso_trans_back_pip";
+  myIsoTransBackPip = sg_make_pipeline(&isopd);
+
+  isopd.cull_mode = SG_CULLMODE_BACK;
+  isopd.label = "wg_iso_trans_front_pip";
+  myIsoTransFrontPip = sg_make_pipeline(&isopd);
+
+  // Isosurface Chart floor backing pipeline & transient buffers
+  sg_pipeline_desc icfpd = {};
+  icfpd.shader = myLineShader;
+  icfpd.layout.buffers[0].stride = sizeof(VertexPos);
+  icfpd.layout.attrs[0].format = SG_VERTEXFORMAT_FLOAT3;
+  icfpd.layout.attrs[0].offset = offsetof(VertexPos, x);
+  icfpd.primitive_type = SG_PRIMITIVETYPE_TRIANGLES;
+  icfpd.cull_mode = SG_CULLMODE_NONE;
+  icfpd.depth.pixel_format = SG_PIXELFORMAT_DEPTH_STENCIL;
+  icfpd.depth.compare = SG_COMPAREFUNC_LESS_EQUAL;
+  icfpd.depth.write_enabled = false;
+  icfpd.color_count = 1;
+  icfpd.colors[0].pixel_format = SG_PIXELFORMAT_RGBA8;
+  icfpd.colors[0].blend.enabled = true;
+  icfpd.colors[0].blend.src_factor_rgb = SG_BLENDFACTOR_SRC_ALPHA;
+  icfpd.colors[0].blend.dst_factor_rgb = SG_BLENDFACTOR_ONE_MINUS_SRC_ALPHA;
+  icfpd.colors[0].blend.src_factor_alpha = SG_BLENDFACTOR_ONE;
+  icfpd.colors[0].blend.dst_factor_alpha = SG_BLENDFACTOR_ONE_MINUS_SRC_ALPHA;
+  icfpd.sample_count = 1;
+  icfpd.label = "wg_iso_chart_fill_pip";
+  myIsoChartFillPip = sg_make_pipeline(&icfpd);
+
+  sg_buffer_desc iclbd = {};
+  iclbd.usage.vertex_buffer = true;
+  iclbd.usage.write_transient = true;
+  iclbd.size = kMaxIsoChartLineVerts * sizeof(VertexPos);
+  iclbd.label = "wg_iso_chart_line_vb";
+  myIsoChartLineVbuf = sg_make_buffer(&iclbd);
+
+  sg_buffer_desc icflbd = {};
+  icflbd.usage.vertex_buffer = true;
+  icflbd.usage.write_transient = true;
+  icflbd.size = 6 * sizeof(VertexPosUV);
+  icflbd.label = "wg_iso_chart_floor_vb";
+  myIsoChartFloorVbuf = sg_make_buffer(&icflbd);
+
+  static const uint32_t kIsoFloorIdx[6] = { 0, 1, 2, 3, 4, 5 };
+  sg_buffer_desc icflibd = {};
+  icflibd.usage.index_buffer = true;
+  icflibd.data = sg_range{kIsoFloorIdx, sizeof(kIsoFloorIdx)};
+  icflibd.label = "wg_iso_chart_floor_ib";
+  myIsoChartFloorIbuf = sg_make_buffer(&icflibd);
+
+  sg_buffer_desc icfbbd = {};
+  icfbbd.usage.vertex_buffer = true;
+  icfbbd.usage.write_transient = true;
+  icfbbd.size = 6 * sizeof(VertexPos);
+  icfbbd.label = "wg_iso_chart_floor_bg_vb";
+  myIsoChartFloorBgVbuf = sg_make_buffer(&icfbbd);
+
   // Samplers
   sg_sampler_desc lsmp = {};
   lsmp.min_filter = SG_FILTER_LINEAR;
@@ -1081,6 +1278,14 @@ void wg_Renderer::shutdown()
   sg_destroy_pipeline(myInstThickLinePip);
   sg_destroy_pipeline(myMapPointPip);
   sg_destroy_pipeline(myStipplePip);
+  sg_destroy_pipeline(myIsoOpaquePip);
+  sg_destroy_pipeline(myIsoTransBackPip);
+  sg_destroy_pipeline(myIsoTransFrontPip);
+  sg_destroy_pipeline(myIsoChartFillPip);
+  sg_destroy_buffer(myIsoChartLineVbuf);
+  sg_destroy_buffer(myIsoChartFloorVbuf);
+  sg_destroy_buffer(myIsoChartFloorIbuf);
+  sg_destroy_buffer(myIsoChartFloorBgVbuf);
   sg_destroy_buffer(myLineQuadVbuf);
   sg_destroy_buffer(myPointQuadVbuf);
   sg_destroy_shader(myTexShader);
@@ -1088,6 +1293,7 @@ void wg_Renderer::shutdown()
   sg_destroy_shader(myThickLineShader);
   sg_destroy_shader(myMapPointShader);
   sg_destroy_shader(myStippleShader);
+  sg_destroy_shader(myIsoShader);
   myInitialized = false;
 }
 
@@ -1117,6 +1323,109 @@ void wg_Renderer::retireSliceGPU(SliceGPU& gpu)
   if (gpu.groundBorderVbuf.id != SG_INVALID_ID) myRetiredBuffers.push_back(gpu.groundBorderVbuf);
   if (gpu.highlightVbuf.id != SG_INVALID_ID) myRetiredBuffers.push_back(gpu.highlightVbuf);
   gpu = SliceGPU{};
+}
+
+void wg_Renderer::retireIsoGPU(IsoGPU& gpu)
+{
+  for (int i = 0; i < kMaxIsoSurfaces; ++i) {
+    if (gpu.slots[i].vbuf.id != SG_INVALID_ID) myRetiredBuffers.push_back(gpu.slots[i].vbuf);
+    if (gpu.slots[i].ibuf.id != SG_INVALID_ID) myRetiredBuffers.push_back(gpu.slots[i].ibuf);
+    if (gpu.chartSlots[i].vbuf.id != SG_INVALID_ID) myRetiredBuffers.push_back(gpu.chartSlots[i].vbuf);
+    if (gpu.chartSlots[i].ibuf.id != SG_INVALID_ID) myRetiredBuffers.push_back(gpu.chartSlots[i].ibuf);
+  }
+  if (gpu.boxVbuf.id != SG_INVALID_ID) myRetiredBuffers.push_back(gpu.boxVbuf);
+  if (gpu.floorTexView.id != SG_INVALID_ID) myRetiredViews.push_back(gpu.floorTexView);
+  if (gpu.floorImg.id != SG_INVALID_ID) myRetiredImages.push_back(gpu.floorImg);
+  gpu = IsoGPU{};
+}
+
+void wg_Renderer::syncIsoFloorGPU(IsoGPU& gpu, int w, int h,
+                                  const std::vector<uint8_t>& rgba, uint64_t floorGen)
+{
+  if (!myInitialized) return;
+  if (floorGen == gpu.uploadedFloorGen) return;
+
+  if (gpu.floorTexView.id != SG_INVALID_ID) {
+    myRetiredViews.push_back(gpu.floorTexView);
+    gpu.floorTexView = {0};
+  }
+  if (gpu.floorImg.id != SG_INVALID_ID) {
+    myRetiredImages.push_back(gpu.floorImg);
+    gpu.floorImg = {0};
+  }
+  gpu.floorW = 0;
+  gpu.floorH = 0;
+
+  if (w > 0 && h > 0 && rgba.size() >= static_cast<size_t>(w) * static_cast<size_t>(h) * 4) {
+    sg_image_desc idesc = {};
+    idesc.width = w;
+    idesc.height = h;
+    idesc.pixel_format = SG_PIXELFORMAT_RGBA8;
+    idesc.data = sg_range{rgba.data(), static_cast<size_t>(w) * static_cast<size_t>(h) * 4};
+    idesc.label = "wg_iso_floor_tex";
+    gpu.floorImg = sg_make_image(&idesc);
+    if (gpu.floorImg.id != SG_INVALID_ID) {
+      sg_view_desc tv = {};
+      tv.texture.image = gpu.floorImg;
+      tv.label = "wg_iso_floor_tex_view";
+      gpu.floorTexView = sg_make_view(&tv);
+      gpu.floorW = w;
+      gpu.floorH = h;
+    }
+  }
+  gpu.uploadedFloorGen = floorGen;
+}
+
+void wg_Renderer::syncIsoSlotGPU(IsoSlotGPU& gpu, const IsoMeshData& mesh, uint64_t meshGen)
+{
+  if (!myInitialized) return;
+  if (meshGen == gpu.uploadedMeshGen) return;
+
+  if (gpu.vbuf.id != SG_INVALID_ID) { myRetiredBuffers.push_back(gpu.vbuf); gpu.vbuf = {0}; }
+  if (gpu.ibuf.id != SG_INVALID_ID) { myRetiredBuffers.push_back(gpu.ibuf); gpu.ibuf = {0}; }
+  gpu.indexCount = 0;
+  gpu.valid = false;
+
+  if (!mesh.posNormVerts.empty() && !mesh.indices.empty()) {
+    sg_buffer_desc vbd = {};
+    vbd.usage.vertex_buffer = true;
+    vbd.data = sg_range{mesh.posNormVerts.data(), mesh.posNormVerts.size() * sizeof(float)};
+    vbd.label = "wg_iso_vb";
+    gpu.vbuf = sg_make_buffer(&vbd);
+
+    sg_buffer_desc ibd = {};
+    ibd.usage.index_buffer = true;
+    ibd.data = sg_range{mesh.indices.data(), mesh.indices.size() * sizeof(uint32_t)};
+    ibd.label = "wg_iso_ib";
+    gpu.ibuf = sg_make_buffer(&ibd);
+
+    if (gpu.vbuf.id != SG_INVALID_ID && gpu.ibuf.id != SG_INVALID_ID) {
+      gpu.indexCount = static_cast<int>(mesh.indices.size());
+      gpu.valid = true;
+    }
+  }
+  gpu.uploadedMeshGen = meshGen;
+}
+
+void wg_Renderer::syncIsoBoxGPU(IsoGPU& gpu, const std::vector<float>& boxLineVerts, uint64_t boxGen)
+{
+  if (!myInitialized) return;
+  if (boxGen == gpu.uploadedBoxGen) return;
+
+  if (gpu.boxVbuf.id != SG_INVALID_ID) { myRetiredBuffers.push_back(gpu.boxVbuf); gpu.boxVbuf = {0}; }
+  gpu.boxVertCount = 0;
+
+  if (!boxLineVerts.empty()) {
+    sg_buffer_desc bbd = {};
+    bbd.usage.vertex_buffer = true;
+    bbd.data = sg_range{boxLineVerts.data(), boxLineVerts.size() * sizeof(float)};
+    bbd.label = "wg_iso_box_vb";
+    gpu.boxVbuf = sg_make_buffer(&bbd);
+    if (gpu.boxVbuf.id != SG_INVALID_ID) {
+      gpu.boxVertCount = static_cast<int>(boxLineVerts.size() / 3);
+    }
+  }
+  gpu.uploadedBoxGen = boxGen;
 }
 
 void wg_Renderer::syncSliceGPU(SliceGPU& gpu, int texW, int texH,
@@ -2482,9 +2791,80 @@ void wg_Renderer::renderPane(PaneFBO& fbo, const RenderPaneParams& params)
     }
   }
 
+  // 3a. Opaque 3D Isosurfaces (drawn before VSlice curtains for clean depth intersection)
+  const Vec3d camEye = params.camera->eyePos();
+  auto drawIsoSurfacePass = [&](const RenderIsoSurface& iso, sg_pipeline pip,
+                                float alphaScale, float fresnelBoost) {
+    if (!iso.gpu || !iso.gpu->valid || iso.gpu->indexCount <= 0) return;
+    sg_apply_pipeline(pip);
+    sg_bindings bind = {};
+    bind.vertex_buffers[0] = iso.gpu->vbuf;
+    bind.index_buffer = iso.gpu->ibuf;
+    sg_apply_bindings(&bind);
+    VsIsoParams isoVs;
+    std::memcpy(isoVs.u_mvp, vsParams.u_mvp, sizeof(isoVs.u_mvp));
+    sg_apply_uniforms(0, sg_range{&isoVs, sizeof(isoVs)});
+    FsIsoParams isoFs = {};
+    isoFs.u_color[0] = iso.color[0];
+    isoFs.u_color[1] = iso.color[1];
+    isoFs.u_color[2] = iso.color[2];
+    isoFs.u_color[3] = std::clamp(iso.color[3] * alphaScale, 0.0f, 1.0f);
+    isoFs.u_eye_pos[0] = static_cast<float>(camEye.x);
+    isoFs.u_eye_pos[1] = static_cast<float>(camEye.y);
+    isoFs.u_eye_pos[2] = static_cast<float>(camEye.z);
+    isoFs.u_eye_pos[3] = fresnelBoost;
+    isoFs.u_up_dir[0] = 0.0f;
+    isoFs.u_up_dir[1] = 0.0f;
+    isoFs.u_up_dir[2] = 0.0f;
+    isoFs.u_up_dir[3] = 0.0f;
+    sg_apply_uniforms(1, sg_range{&isoFs, sizeof(isoFs)});
+    sg_draw(0, iso.gpu->indexCount, 1);
+  };
+
+  for (const auto& iso : params.isoSurfaces) {
+    if (iso.color[3] >= 0.98f) {
+      drawIsoSurfacePass(iso, myIsoOpaquePip, 1.0f, 0.0f);
+    }
+  }
+
   // 3b. 3D Vertical Slice curtains
   for (const auto& sl : params.vsliceSlices) {
     drawSliceLayer(sl);
+  }
+
+  // 3c. Translucent 3D Isosurfaces (sorted high-threshold/inner to low-threshold/outer, glass backface attenuation)
+  if (!params.isoSurfaces.empty()) {
+    std::vector<const RenderIsoSurface*> transIsos;
+    transIsos.reserve(params.isoSurfaces.size());
+    for (const auto& iso : params.isoSurfaces) {
+      if (iso.color[3] > 0.01f && iso.color[3] < 0.98f && iso.gpu && iso.gpu->valid) {
+        transIsos.push_back(&iso);
+      }
+    }
+    std::sort(transIsos.begin(), transIsos.end(),
+              [](const RenderIsoSurface* a, const RenderIsoSurface* b) {
+                return a->isoValue > b->isoValue;
+              });
+    for (const RenderIsoSurface* iso : transIsos) {
+      drawIsoSurfacePass(*iso, myIsoTransBackPip, 0.35f, 0.12f);
+      drawIsoSurfacePass(*iso, myIsoTransFrontPip, 1.0f, 0.42f);
+    }
+  }
+
+  // 3d. 3D Isosurface bounding box wireframe
+  if (params.isoBox.gpu && params.isoBox.gpu->boxVbuf.id != SG_INVALID_ID &&
+      params.isoBox.gpu->boxVertCount > 0) {
+    sg_apply_pipeline(myLinePip);
+    sg_bindings bind = {};
+    bind.vertex_buffers[0] = params.isoBox.gpu->boxVbuf;
+    sg_apply_bindings(&bind);
+    sg_apply_uniforms(0, sg_range{&vsParams, sizeof(vsParams)});
+    FsTintParams bcol = {{
+      params.isoBox.color[0], params.isoBox.color[1],
+      params.isoBox.color[2], std::clamp(params.isoBox.color[3], 0.0f, 1.0f)
+    }};
+    sg_apply_uniforms(1, sg_range{&bcol, sizeof(bcol)});
+    sg_draw(0, params.isoBox.gpu->boxVertCount, 1);
   }
 
   // 4. 2D Table bounding box outline (animated white/blue stipple)
@@ -2507,6 +2887,229 @@ void wg_Renderer::renderPane(PaneFBO& fbo, const RenderPaneParams& params)
   // 6. Center North Compass (Earth-tangent 3D overlay, depth test disabled)
   if (params.showCompass) {
     renderCompass(params, vpMat);
+  }
+
+  sg_end_pass();
+}
+
+void wg_Renderer::renderIsoChart(PaneFBO& fbo, const RenderIsoChartParams& params)
+{
+  if (!myInitialized) return;
+  const int w = std::max(params.width, 1);
+  const int h = std::max(params.height, 1);
+  fbo.ensureSize(w, h);
+
+  const float hx = std::max(0.05f, params.hx);
+  const float hy = std::max(0.05f, params.hy);
+  const float hz = std::max(0.05f, params.hz);
+
+  const Mat4f mvp = params.vpMat.toFloat();
+  VsParams vsParams;
+  std::memcpy(vsParams.u_mvp, mvp.m, sizeof(vsParams.u_mvp));
+
+  // Build transient geometry BEFORE sg_begin_pass()
+  const VertexPos floorBgVerts[6] = {
+    { -hx, -hy, -0.002f }, {  hx, -hy, -0.002f }, {  hx,  hy, -0.002f },
+    { -hx, -hy, -0.002f }, {  hx,  hy, -0.002f }, { -hx,  hy, -0.002f }
+  };
+  if (myIsoChartFloorBgVbuf.id != SG_INVALID_ID) {
+    sg_write_buffer_desc wbd = {};
+    wbd.src.data = sg_range{floorBgVerts, sizeof(floorBgVerts)};
+    wbd.dst.buffer = myIsoChartFloorBgVbuf;
+    sg_write_buffer_transient(&wbd);
+  }
+
+  const VertexPosUV floorTexVerts[6] = {
+    { -hx, -hy, 0.002f, 0.0f, 0.0f }, {  hx, -hy, 0.002f, 1.0f, 0.0f }, {  hx,  hy, 0.002f, 1.0f, 1.0f },
+    { -hx, -hy, 0.002f, 0.0f, 0.0f }, {  hx,  hy, 0.002f, 1.0f, 1.0f }, { -hx,  hy, 0.002f, 0.0f, 1.0f }
+  };
+  if (myIsoChartFloorVbuf.id != SG_INVALID_ID) {
+    sg_write_buffer_desc wbd = {};
+    wbd.src.data = sg_range{floorTexVerts, sizeof(floorTexVerts)};
+    wbd.dst.buffer = myIsoChartFloorVbuf;
+    sg_write_buffer_transient(&wbd);
+  }
+
+  std::vector<VertexPos> lineVerts;
+  lineVerts.reserve(256);
+  auto pushSeg = [&](float x0, float y0, float z0, float x1, float y1, float z1) {
+    if (lineVerts.size() + 2 > kMaxIsoChartLineVerts) return;
+    lineVerts.push_back({ x0, y0, z0 });
+    lineVerts.push_back({ x1, y1, z1 });
+  };
+
+  int gridStart = 0;
+  int gridCount = 0;
+  if (params.showGrid) {
+    const float backX = (params.eyePos.x >= 0.0) ? -hx : hx;
+    const float backY = (params.eyePos.y >= 0.0) ? -hy : hy;
+    const float backZ = (params.eyePos.z >= static_cast<double>(hz) * 0.5) ? 0.0f : hz;
+
+    constexpr int kDiv = 4;
+    for (int i = 1; i < kDiv; ++i) {
+      const float t = static_cast<float>(i) / static_cast<float>(kDiv);
+      const float vx = -hx + 2.0f * hx * t;
+      const float vy = -hy + 2.0f * hy * t;
+      const float vz = hz * t;
+
+      // Floor / ceiling back face
+      pushSeg(vx, -hy, backZ, vx,  hy, backZ);
+      pushSeg(-hx, vy, backZ,  hx, vy, backZ);
+      // X back wall
+      pushSeg(backX, vy, 0.0f, backX, vy, hz);
+      pushSeg(backX, -hy, vz,  backX,  hy, vz);
+      // Y back wall
+      pushSeg(vx, backY, 0.0f, vx, backY, hz);
+      pushSeg(-hx, backY, vz,   hx, backY, vz);
+    }
+    gridCount = static_cast<int>(lineVerts.size()) - gridStart;
+  }
+
+  const int edgeStart = static_cast<int>(lineVerts.size());
+  // Bottom rectangle
+  pushSeg(-hx, -hy, 0.0f,  hx, -hy, 0.0f);
+  pushSeg( hx, -hy, 0.0f,  hx,  hy, 0.0f);
+  pushSeg( hx,  hy, 0.0f, -hx,  hy, 0.0f);
+  pushSeg(-hx,  hy, 0.0f, -hx, -hy, 0.0f);
+  // Top rectangle
+  pushSeg(-hx, -hy, hz,  hx, -hy, hz);
+  pushSeg( hx, -hy, hz,  hx,  hy, hz);
+  pushSeg( hx,  hy, hz, -hx,  hy, hz);
+  pushSeg(-hx,  hy, hz, -hx, -hy, hz);
+  // 4 vertical edges
+  pushSeg(-hx, -hy, 0.0f, -hx, -hy, hz);
+  pushSeg( hx, -hy, 0.0f,  hx, -hy, hz);
+  pushSeg( hx,  hy, 0.0f,  hx,  hy, hz);
+  pushSeg(-hx,  hy, 0.0f, -hx,  hy, hz);
+  const int edgeCount = static_cast<int>(lineVerts.size()) - edgeStart;
+
+  if (!lineVerts.empty() && myIsoChartLineVbuf.id != SG_INVALID_ID) {
+    sg_write_buffer_desc wbd = {};
+    wbd.src.data = sg_range{lineVerts.data(), lineVerts.size() * sizeof(VertexPos)};
+    wbd.dst.buffer = myIsoChartLineVbuf;
+    sg_write_buffer_transient(&wbd);
+  }
+
+  sg_pass pass = {};
+  pass.action.colors[0].load_action = SG_LOADACTION_CLEAR;
+  pass.action.colors[0].store_action = SG_STOREACTION_STORE;
+  if (params.lightTheme) {
+    pass.action.colors[0].clear_value = { 0.97f, 0.975f, 0.985f, 1.0f };
+  } else {
+    pass.action.colors[0].clear_value = { 0.075f, 0.095f, 0.125f, 1.0f };
+  }
+  pass.action.depth.load_action = SG_LOADACTION_CLEAR;
+  pass.action.depth.store_action = SG_STOREACTION_DONTCARE;
+  pass.action.depth.clear_value = 1.0f;
+  pass.attachments.colors[0] = fbo.colorAttView;
+  pass.attachments.depth_stencil = fbo.depthAttView;
+
+  sg_begin_pass(&pass);
+
+  // 1. Subtle floor backing quad
+  if (myIsoChartFloorBgVbuf.id != SG_INVALID_ID) {
+    sg_apply_pipeline(myIsoChartFillPip);
+    sg_bindings bind = {};
+    bind.vertex_buffers[0] = myIsoChartFloorBgVbuf;
+    sg_apply_bindings(&bind);
+    sg_apply_uniforms(0, sg_range{&vsParams, sizeof(vsParams)});
+    FsTintParams bgCol = params.lightTheme
+      ? FsTintParams{{ 0.90f, 0.92f, 0.95f, 0.95f }}
+      : FsTintParams{{ 0.11f, 0.14f, 0.18f, 0.92f }};
+    sg_apply_uniforms(1, sg_range{&bgCol, sizeof(bgCol)});
+    sg_draw(0, 6, 1);
+  }
+
+  // 2. Back-wall gridlines & outer cube edges
+  if (myIsoChartLineVbuf.id != SG_INVALID_ID) {
+    sg_apply_pipeline(myLinePip);
+    sg_bindings bind = {};
+    bind.vertex_buffers[0] = myIsoChartLineVbuf;
+    sg_apply_bindings(&bind);
+    sg_apply_uniforms(0, sg_range{&vsParams, sizeof(vsParams)});
+    if (gridCount > 0) {
+      FsTintParams gCol = params.lightTheme
+        ? FsTintParams{{ 0.46f, 0.50f, 0.56f, 0.58f }}
+        : FsTintParams{{ 0.78f, 0.85f, 0.94f, 0.48f }};
+      sg_apply_uniforms(1, sg_range{&gCol, sizeof(gCol)});
+      sg_draw(gridStart, gridCount, 1);
+    }
+    if (edgeCount > 0) {
+      FsTintParams eCol = params.lightTheme
+        ? FsTintParams{{ 0.28f, 0.32f, 0.38f, 0.85f }}
+        : FsTintParams{{ 0.74f, 0.84f, 0.95f, 0.80f }};
+      sg_apply_uniforms(1, sg_range{&eCol, sizeof(eCol)});
+      sg_draw(edgeStart, edgeCount, 1);
+    }
+  }
+
+  // 3. Optional 2D Floor Composite map
+  if (params.showFloorMap && params.floorGpu &&
+      params.floorGpu->floorTexView.id != SG_INVALID_ID &&
+      myIsoChartFloorVbuf.id != SG_INVALID_ID &&
+      myIsoChartFloorIbuf.id != SG_INVALID_ID) {
+    sg_apply_pipeline(myProdPip);
+    sg_bindings bind = {};
+    bind.vertex_buffers[0] = myIsoChartFloorVbuf;
+    bind.index_buffer = myIsoChartFloorIbuf;
+    bind.views[0] = params.floorGpu->floorTexView;
+    bind.samplers[0] = myNearestClampSampler;
+    sg_apply_bindings(&bind);
+    sg_apply_uniforms(0, sg_range{&vsParams, sizeof(vsParams)});
+    FsTintParams tint = {{ 1.0f, 1.0f, 1.0f, 0.88f }};
+    sg_apply_uniforms(1, sg_range{&tint, sizeof(tint)});
+    sg_draw(0, 6, 1);
+  }
+
+  // 4 & 5. Opaque then sorted translucent 3D isosurfaces (glass backface attenuation)
+  auto drawSurface = [&](const RenderIsoSurface& iso, sg_pipeline pip,
+                         float alphaScale, float fresnelBoost) {
+    if (!iso.gpu || !iso.gpu->valid || iso.gpu->indexCount <= 0) return;
+    sg_apply_pipeline(pip);
+    sg_bindings bind = {};
+    bind.vertex_buffers[0] = iso.gpu->vbuf;
+    bind.index_buffer = iso.gpu->ibuf;
+    sg_apply_bindings(&bind);
+    VsIsoParams isoVs;
+    std::memcpy(isoVs.u_mvp, vsParams.u_mvp, sizeof(isoVs.u_mvp));
+    sg_apply_uniforms(0, sg_range{&isoVs, sizeof(isoVs)});
+    FsIsoParams isoFs = {};
+    isoFs.u_color[0] = iso.color[0];
+    isoFs.u_color[1] = iso.color[1];
+    isoFs.u_color[2] = iso.color[2];
+    isoFs.u_color[3] = std::clamp(iso.color[3] * alphaScale, 0.0f, 1.0f);
+    isoFs.u_eye_pos[0] = static_cast<float>(params.eyePos.x);
+    isoFs.u_eye_pos[1] = static_cast<float>(params.eyePos.y);
+    isoFs.u_eye_pos[2] = static_cast<float>(params.eyePos.z);
+    isoFs.u_eye_pos[3] = fresnelBoost;
+    isoFs.u_up_dir[0] = 0.0f;
+    isoFs.u_up_dir[1] = 0.0f;
+    isoFs.u_up_dir[2] = 1.0f;
+    isoFs.u_up_dir[3] = 1.0f;
+    sg_apply_uniforms(1, sg_range{&isoFs, sizeof(isoFs)});
+    sg_draw(0, iso.gpu->indexCount, 1);
+  };
+
+  for (const auto& iso : params.surfaces) {
+    if (iso.color[3] >= 0.98f) {
+      drawSurface(iso, myIsoOpaquePip, 1.0f, 0.0f);
+    }
+  }
+
+  std::vector<const RenderIsoSurface*> trans;
+  trans.reserve(params.surfaces.size());
+  for (const auto& iso : params.surfaces) {
+    if (iso.color[3] > 0.01f && iso.color[3] < 0.98f && iso.gpu && iso.gpu->valid) {
+      trans.push_back(&iso);
+    }
+  }
+  std::sort(trans.begin(), trans.end(),
+            [](const RenderIsoSurface* a, const RenderIsoSurface* b) {
+              return a->isoValue > b->isoValue;
+            });
+  for (const RenderIsoSurface* iso : trans) {
+    drawSurface(*iso, myIsoTransBackPip, 0.35f, 0.12f);
+    drawSurface(*iso, myIsoTransFrontPip, 1.0f, 0.42f);
   }
 
   sg_end_pass();

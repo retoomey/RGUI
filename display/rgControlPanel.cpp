@@ -1110,6 +1110,7 @@ void wg_App::drawFeaturesToolsSubTab(DisplayPane& pane)
     Table2D = 0,
     VerticalSlice,
     CappiView,
+    Isosurface,
     PpiView,
     VolumeDebug
   };
@@ -1123,6 +1124,7 @@ void wg_App::drawFeaturesToolsSubTab(DisplayPane& pane)
     { ViewKind::Table2D,       "2D Table",       pane.show2DTable },
     { ViewKind::VerticalSlice, "Vertical Slice", pane.slice.isVSliceActive() },
     { ViewKind::CappiView,     "3D CAPPI",       pane.slice.isCappiActive() },
+    { ViewKind::Isosurface,    "Isosurface",     pane.iso.enabled },
     { ViewKind::PpiView,       "PPI View",       pane.slice.showPpiView },
     { ViewKind::VolumeDebug,   "Volume Debug",   pane.slice.showVolumeDebug },
   };
@@ -1134,6 +1136,7 @@ void wg_App::drawFeaturesToolsSubTab(DisplayPane& pane)
       case ViewKind::Table2D:       pane.show2DTable = vis; break;
       case ViewKind::VerticalSlice: setPaneShowVerticalSlice(pane, vis); break;
       case ViewKind::CappiView:     setPaneShowCappiView(pane, vis); break;
+      case ViewKind::Isosurface:    setPaneShowIsosurface(pane, vis); break;
       case ViewKind::PpiView:       pane.slice.showPpiView = vis; break;
       case ViewKind::VolumeDebug:   pane.slice.showVolumeDebug = vis; break;
     }
@@ -1241,7 +1244,7 @@ void wg_App::drawFeaturesToolsSubTab(DisplayPane& pane)
     }
     ImGui::EndDisabled();
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
-      ImGui::SetTooltip("Lock all Tools (2D Table, Vertical Slice, 3D CAPPI,\nPPI View, Volume Debug) to this product instead of\nfollowing the selected product.");
+      ImGui::SetTooltip("Lock all Tools (2D Table, Vertical Slice, 3D CAPPI,\nIsosurface, PPI View, Volume Debug) to this product\ninstead of following the selected product.");
     }
 
     const float curRight = ImGui::GetItemRectMax().x - ImGui::GetWindowPos().x;
@@ -1548,6 +1551,258 @@ void wg_App::drawFeaturesToolsSubTab(DisplayPane& pane)
       if (ImGui::Checkbox("Transparent##vw_cap", &probe.transparent)) probe.touchOptions();
       sameLineIfFits(chkW("Latest Volume"));
       if (ImGui::Checkbox("Latest Volume##vw_cap", &probe.useVirtualVolume)) probe.touchOptions();
+      break;
+    }
+
+    case ViewKind::Isosurface: {
+      drawSliceSupportWarning();
+      IsoBoxState& iso = pane.iso;
+      if (pane.flatProjection && iso.showWorldIso) {
+        ImGui::TextColored(ImVec4(0.95f, 0.75f, 0.35f, 1.0f),
+                           "3D World overlay requires 3D Globe view (Chart Panel works in Flat mode).");
+      }
+
+      ImGui::AlignTextToFramePadding();
+      ImGui::TextUnformatted("Display:");
+      sameLineIfFits(chkW("Chart Panel"));
+      if (ImGui::Checkbox("Chart Panel##vw_iso_chart", &iso.showChartPanel) && iso.showChartPanel) {
+        iso.markAllChartProjectDirty();
+        iso.floorDirty = true;
+      }
+      sameLineIfFits(chkW("3D World"));
+      if (ImGui::Checkbox("3D World##vw_iso_world", &iso.showWorldIso) && iso.showWorldIso) {
+        iso.markAllProjectDirty();
+      }
+      sameLineIfFits(chkW("Show Box"));
+      if (ImGui::Checkbox("Show Box##vw_iso_box", &iso.showBox) && iso.showBox) {
+        iso.boxMeshDirty = true;
+      }
+      sameLineIfFits(chkW("Floor Map"));
+      if (ImGui::Checkbox("Floor Map##vw_iso_floor", &iso.chartShowFloorMap) && iso.chartShowFloorMap) {
+        iso.floorDirty = true;
+      }
+      sameLineIfFits(chkW("Light BG"));
+      ImGui::Checkbox("Light BG##vw_iso_light", &iso.chartLightTheme);
+
+      if (ImGui::Button("Fit View##vw_iso_fit")) {
+        fitIsoBoxToView(pane);
+      }
+      if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("Fit the isosurface bounding box to the current viewport.");
+      }
+      const bool hasVSliceLine = (probe.mode == VSliceMode::LineFinished);
+      sameLineIfFits(btnW("Match VSlice"));
+      ImGui::BeginDisabled(!hasVSliceLine);
+      if (ImGui::Button("Match VSlice##vw_iso_vs")) {
+        fitIsoBoxToVSlice(pane);
+      }
+      ImGui::EndDisabled();
+      if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+        ImGui::SetTooltip(hasVSliceLine
+                            ? "Frame the bounding box around the active Vertical Slice line."
+                            : "Draw a Vertical Slice line first.");
+      }
+      sameLineIfFits(btnW("Full Vol"));
+      if (ImGui::Button("Full Vol##vw_iso_full")) {
+        fitIsoBoxToVolume(pane);
+      }
+      if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("Fit the bounding box to the full LatLonHeightGrid or radar core area.");
+      }
+      sameLineIfFits(btnW("Auto Shell"));
+      ImGui::BeginDisabled(pane.slice.volume == nullptr);
+      if (ImGui::Button("Auto Shell##vw_iso_autoshell") && pane.slice.volume) {
+        iso.applyAutoShellPreset(*pane.slice.volume);
+      }
+      ImGui::EndDisabled();
+      if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+        ImGui::SetTooltip("Automatically configure 3 nested shells (18%% / 45%% / 100%%) from the product color key and current box data.");
+      }
+      sameLineIfFits(btnW("Export..."));
+      if (ImGui::Button("Export...##vw_iso_export")) {
+        ImGui::OpenPopup("##iso_export_menu");
+      }
+      if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("Export the 3D Isosurface Chart as a PNG screenshot or self-contained Python/Matplotlib 3D script.");
+      }
+      if (ImGui::BeginPopup("##iso_export_menu")) {
+        bool anyIsoTris = false;
+        for (int k = 0; k < kMaxIsoSurfaces; ++k) {
+          if (iso.slots[k].enabled && iso.slots[k].mesh.indices.size() >= 3) {
+            anyIsoTris = true;
+            break;
+          }
+        }
+        const bool canCapturePng = iso.enabled && iso.showChartPanel && iso.lastIsoCanvasRect.valid();
+        const bool canExportPy = iso.enabled &&
+                                 pane.slice.supportStatus == SliceSupportStatus::Supported &&
+                                 pane.slice.volume != nullptr && anyIsoTris;
+        if (ImGui::MenuItem("Isosurface Chart Screenshot (PNG)...", nullptr, false, canCapturePng)) {
+          openIsoPngExportModal(pane);
+        }
+        if (!canCapturePng && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+          ImGui::SetTooltip("Enable Isosurface and Chart Panel first.");
+        }
+        if (ImGui::MenuItem("Python / Matplotlib 3D Figure (.py)...", nullptr, false, canExportPy)) {
+          openIsoPythonExportModal(pane);
+        }
+        if (!canExportPy && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+          ImGui::SetTooltip("Enable at least one active isosurface shell with data in the bounding box.");
+        }
+        ImGui::EndPopup();
+      }
+      const float zSliderW = std::min(115.0f * myUiMetrics.textScale, std::max(68.0f, propAvail * 0.25f));
+      sameLineIfFits(zSliderW + st.ItemInnerSpacing.x + ImGui::CalcTextSize("Z Scale").x);
+      ImGui::SetNextItemWidth(zSliderW);
+      if (ImGui::SliderFloat("Z Scale##vw_iso_zscale", &iso.chartZScale, 1.0f, 10.0f, "%.1fx")) {
+        iso.markAllChartProjectDirty();
+      }
+      if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("Vertical exaggeration used inside the 3D Isosurface Chart Panel.");
+      }
+
+      const double hScale = myReadoutPrefs.englishUnits ? 3.280839895013123 : 1.0;
+      const char* hFmt = myReadoutPrefs.englishUnits ? "%.1f Kft" : "%.1f km";
+      const float htW = std::min(92.0f * myUiMetrics.textScale, std::max(60.0f, propAvail * 0.20f));
+      const float maxVolH = static_cast<float>((pane.slice.volume ? std::max(2.0, pane.slice.volume->maxHeightKm) : 25.0) * hScale);
+
+      float minHDisp = static_cast<float>(iso.minHeightKm * hScale);
+      float maxHDisp = static_cast<float>(iso.maxHeightKm * hScale);
+      ImGui::AlignTextToFramePadding();
+      ImGui::TextUnformatted("H:");
+      ImGui::SameLine();
+      ImGui::SetNextItemWidth(htW);
+      if (ImGui::DragFloat("##vw_iso_hmin", &minHDisp, 0.25f, 0.0f, std::max(0.5f, maxHDisp - static_cast<float>(0.5 * hScale)), hFmt)) {
+        iso.minHeightKm = std::clamp(static_cast<double>(minHDisp) / hScale, 0.0, iso.maxHeightKm - 0.5);
+        iso.markGridDirty();
+      }
+      ImGui::SameLine();
+      ImGui::TextUnformatted("-");
+      ImGui::SameLine();
+      ImGui::SetNextItemWidth(htW);
+      if (ImGui::DragFloat("##vw_iso_hmax", &maxHDisp, 0.25f, std::max(static_cast<float>(0.5 * hScale), minHDisp + static_cast<float>(0.5 * hScale)), maxVolH, hFmt)) {
+        iso.maxHeightKm = std::clamp(static_cast<double>(maxHDisp) / hScale, iso.minHeightKm + 0.5, 40.0);
+        iso.markGridDirty();
+      }
+
+      static const char* kResLabels[] = { "Coarse (32)", "Medium (48)", "Fine (64)", "Ultra (80)" };
+      int resIdx = std::clamp(static_cast<int>(iso.resPreset), 0, 3);
+      const float resW = ImGui::CalcTextSize("Medium (48)").x + st.FramePadding.x * 2.0f +
+                         ImGui::GetFrameHeight() + 12.0f;
+      sameLineIfFits(resW + st.ItemSpacing.x);
+      ImGui::SetNextItemWidth(resW);
+      if (ImGui::Combo("##vw_iso_res", &resIdx, kResLabels, 4)) {
+        iso.resPreset = static_cast<IsoResPreset>(resIdx);
+        iso.markGridDirty();
+      }
+      if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("3D sampling grid resolution (NX x NY x NZ). Higher values capture finer detail.");
+      }
+
+      sameLineIfFits(chkW("Interp"));
+      if (ImGui::Checkbox("Interp##vw_iso_interp", &iso.interpolate)) {
+        iso.markGridDirty();
+      }
+      if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("Vertically interpolate between radar tilts or height layers.");
+      }
+      sameLineIfFits(chkW("Cap Box"));
+      if (ImGui::Checkbox("Cap Box##vw_iso_cap", &iso.capBoundaries)) {
+        iso.markGridDirty();
+      }
+      if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("Close open isosurfaces where they intersect the bounding box walls.");
+      }
+      sameLineIfFits(chkW("Link"));
+      ImGui::Checkbox("Link##vw_iso_link", &iso.linkShells);
+      if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("Shift all 3 shell thresholds together when dragging any threshold slider.");
+      }
+
+      // Nested surface slots table
+      const std::string units = (pane.slice.volume && !pane.slice.volume->units.empty())
+        ? pane.slice.volume->units
+        : "";
+      size_t totalTris = 0;
+      if (ImGui::BeginTable("##iso_slots_tbl", 5,
+                            ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_SizingStretchProp)) {
+        const float onW = ImGui::GetFrameHeight() + st.CellPadding.x * 2.0f + 2.0f;
+        const float colW = ImGui::GetFrameHeight() + st.CellPadding.x * 2.0f + 4.0f;
+        const float lockW = ImGui::GetFrameHeight() + st.CellPadding.x * 2.0f + 2.0f;
+        ImGui::TableSetupColumn("On", ImGuiTableColumnFlags_WidthFixed, onW);
+        ImGui::TableSetupColumn("Threshold", ImGuiTableColumnFlags_WidthStretch, 1.3f);
+        ImGui::TableSetupColumn("Col", ImGuiTableColumnFlags_WidthFixed, colW);
+        ImGui::TableSetupColumn("Lk", ImGuiTableColumnFlags_WidthFixed, lockW);
+        ImGui::TableSetupColumn("Opacity", ImGuiTableColumnFlags_WidthStretch, 1.0f);
+        ImGui::TableHeadersRow();
+
+        for (int s = 0; s < kMaxIsoSurfaces; ++s) {
+          IsoSurfaceSlot& slot = iso.slots[s];
+          ImGui::TableNextRow();
+          ImGui::PushID(s);
+
+          ImGui::TableSetColumnIndex(0);
+          if (ImGui::Checkbox("##iso_on", &slot.enabled)) {
+            slot.extractDirty = true;
+            slot.projectDirty = true;
+          }
+
+          ImGui::TableSetColumnIndex(1);
+          ImGui::SetNextItemWidth(-FLT_MIN);
+          std::string valFmt = units.empty() ? "%.1f" : ("%.1f " + units);
+          float newVal = slot.isoValue;
+          if (ImGui::SliderFloat("##iso_val", &newVal, iso.rangeMin, iso.rangeMax, valFmt.c_str())) {
+            iso.setSlotIsoValue(s, newVal, pane.slice.volume.get());
+          }
+          if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Isosurface threshold (Ctrl+click to type exact value).");
+          }
+
+          ImGui::TableSetColumnIndex(2);
+          if (ImGui::ColorEdit3("##iso_col", slot.color, ImGuiColorEditFlags_NoInputs)) {
+            slot.lockColor = true;
+          }
+
+          ImGui::TableSetColumnIndex(3);
+          if (ImGui::Checkbox("##iso_lk", &slot.lockColor)) {
+            if (!slot.lockColor && pane.slice.volume) {
+              iso.syncUnlockedSlotColors(*pane.slice.volume);
+            }
+          }
+          if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Lock custom color (unchecked follows the product colormap).");
+          }
+
+          ImGui::TableSetColumnIndex(4);
+          ImGui::SetNextItemWidth(-FLT_MIN);
+          float opPct = std::clamp(slot.opacity, 0.05f, 1.0f) * 100.0f;
+          if (ImGui::SliderFloat("##iso_op", &opPct, 5.0f, 100.0f, "%.0f%%")) {
+            slot.opacity = std::clamp(opPct / 100.0f, 0.05f, 1.0f);
+          }
+
+          if (slot.enabled) totalTris += slot.triangleCount;
+          ImGui::PopID();
+        }
+        ImGui::EndTable();
+      }
+
+      if (iso.fieldValid) {
+        ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+        if (!units.empty()) {
+          ImGui::TextWrapped("%.1f..%.1f %s | %dx%dx%d | %zu tris",
+                             iso.fieldMin, iso.fieldMax, units.c_str(),
+                             iso.gridNx, iso.gridNy, iso.gridNz, totalTris);
+        } else {
+          ImGui::TextWrapped("%.1f..%.1f | %dx%dx%d | %zu tris",
+                             iso.fieldMin, iso.fieldMax,
+                             iso.gridNx, iso.gridNy, iso.gridNz, totalTris);
+        }
+        ImGui::PopStyleColor();
+      } else if (pane.iso.enabled && pane.slice.supportStatus == SliceSupportStatus::Supported) {
+        ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+        ImGui::TextWrapped("No valid data in box (drag handles or click Full Vol).");
+        ImGui::PopStyleColor();
+      }
       break;
     }
 

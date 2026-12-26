@@ -467,6 +467,103 @@ bool wg_App::handleVSlice3DWorldInteraction(DisplayPane& pane,
   return false;
 }
 
+void wg_App::drawIsoBox3DWorldOverlay(const DisplayPane& pane,
+                                      const wg_Camera& cam, bool flatMode,
+                                      ImDrawList* dl, const ImVec2& imgPos,
+                                      const ImVec2& imgSize, double aspect)
+{
+  const IsoBoxState& iso = pane.iso;
+  if (!iso.boxInitialized) return;
+
+  Vec3d pts[5];
+  iso.getControlPoints(pts, flatMode);
+  for (int k = 0; k < 5; ++k) {
+    ImVec2 sp;
+    if (!projectECEFToScreen(cam, aspect, imgPos, imgSize, pts[k], sp)) continue;
+    const bool hilite = (static_cast<int>(iso.activeHandle) == k && iso.dragging) ||
+                        (static_cast<int>(iso.hoveredHandle) == k);
+    drawBoxHandle(dl, sp, k == 4, hilite, 0.90f);
+  }
+}
+
+bool wg_App::handleIsoBox3DWorldInteraction(DisplayPane& pane,
+                                            const wg_Camera& cam, bool flatMode,
+                                            const ImVec2& imgPos, const ImVec2& imgSize,
+                                            double aspect, bool hovered)
+{
+  IsoBoxState& iso = pane.iso;
+  if (!iso.boxInitialized) return false;
+
+  ImGuiIO& io = ImGui::GetIO();
+  auto toNDC = [&](const ImVec2& mp, double& nx, double& ny) {
+    nx = ((mp.x - imgPos.x) / std::max(imgSize.x, 1.0f)) * 2.0 - 1.0;
+    ny = 1.0 - ((mp.y - imgPos.y) / std::max(imgSize.y, 1.0f)) * 2.0;
+  };
+
+  if (hovered && !iso.dragging) {
+    iso.hoveredHandle = IsoBoxHandle::None;
+    Vec3d pts[5];
+    iso.getControlPoints(pts, flatMode);
+    for (int k = 0; k < 5; ++k) {
+      ImVec2 sp;
+      if (projectECEFToScreen(cam, aspect, imgPos, imgSize, pts[k], sp)) {
+        if (std::abs(io.MousePos.x - sp.x) <= 10.0f &&
+            std::abs(io.MousePos.y - sp.y) <= 10.0f) {
+          iso.hoveredHandle = static_cast<IsoBoxHandle>(k);
+          break;
+        }
+      }
+    }
+  } else if (!hovered && !iso.dragging) {
+    iso.hoveredHandle = IsoBoxHandle::None;
+  }
+
+  if (iso.dragging && ImGui::IsMouseReleased(ImGuiMouseButton_Left)) {
+    iso.dragging = false;
+    iso.activeHandle = IsoBoxHandle::None;
+    iso.markGridDirty();
+    return true;
+  }
+
+  if (hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Left) &&
+      iso.hoveredHandle != IsoBoxHandle::None) {
+    double nx = 0.0, ny = 0.0, lat = 0.0, lon = 0.0;
+    toNDC(io.MousePos, nx, ny);
+    if (cam.screenToLatLon(nx, ny, aspect, lat, lon)) {
+      iso.beginHandleDrag(iso.hoveredHandle, lat, lon);
+      return true;
+    }
+  }
+
+  if (iso.dragging && ImGui::IsMouseDragging(ImGuiMouseButton_Left, 0.0f)) {
+    double nx = 0.0, ny = 0.0, lat = 0.0, lon = 0.0;
+    toNDC(io.MousePos, nx, ny);
+    if (cam.screenToLatLon(nx, ny, aspect, lat, lon)) {
+      iso.moveHandle(iso.activeHandle, lat, lon);
+      if (pane.slice.volume) {
+        const int hs = std::clamp(myDisplayPrefs.heightScale, 1, 20);
+        iso.sampleScalarGrid(*pane.slice.volume, true);
+        for (int s = 0; s < kMaxIsoSurfaces; ++s) {
+          if (iso.slots[s].enabled) {
+            iso.extractSlotMesh(s);
+            iso.projectSlotMesh(s, flatMode, hs);
+            if (iso.showChartPanel) {
+              iso.projectSlotChartMesh(s);
+            }
+          }
+        }
+        if (iso.showChartPanel) {
+          iso.rebuildFloorComposite(*pane.slice.volume);
+        }
+        iso.rebuildBoxWireframe(flatMode, hs);
+      }
+    }
+    return !io.KeyShift;
+  }
+
+  return false;
+}
+
 void wg_App::drawLeftSubViewColumn(DisplayPane& pane,
                                    const LoadedProduct* tableLoaded,
                                    int tableHeightLayerIdx,
@@ -488,10 +585,11 @@ void wg_App::drawLeftSubViewColumn(DisplayPane& pane,
   SliceProbe& probe = sliceProbeForPane(pane);
   PaneSliceState& ps = pane.slice;
 
-  enum SubViewKind { SubVSlice, SubCAPPI, SubPPI, SubTable2D, SubDebug };
+  enum SubViewKind { SubVSlice, SubCAPPI, SubIso, SubPPI, SubTable2D, SubDebug };
   std::vector<SubViewKind> views;
   if (ps.showVerticalSlice) views.push_back(SubVSlice);
   if (ps.showCappiView)     views.push_back(SubCAPPI);
+  if (pane.iso.enabled && pane.iso.showChartPanel) views.push_back(SubIso);
   if (ps.showPpiView)       views.push_back(SubPPI);
   if (pane.show2DTable)     views.push_back(SubTable2D);
   if (ps.showVolumeDebug)   views.push_back(SubDebug);
@@ -942,6 +1040,338 @@ void wg_App::drawLeftSubViewColumn(DisplayPane& pane,
         dl->AddRect(dMin, dMax, IM_COL32(static_cast<int>(bc[0] * 255),
                                          static_cast<int>(bc[1] * 255),
                                          static_cast<int>(bc[2] * 255), 255));
+        if (ps.volumeLoading) {
+          drawSliceLoadingBadge(dl, dMin, dMax, "Loading volume...");
+        }
+        break;
+      }
+
+      case SubIso: {
+        IsoBoxState& iso = pane.iso;
+        std::string title = shortDisp.empty()
+          ? std::string("3D Isosurface")
+          : ("3D Isosurface - " + shortDisp);
+        if (ps.pinProduct) title += " [Pinned]";
+        if (!sliceSupported) {
+          bool act = false;
+          drawSlicePlaceholder(dl, vMin, vMax, title.c_str(), ps.statusDetail,
+                               "##iso_placeholder", act);
+          if (act) wantActivatePane = true;
+          break;
+        }
+
+        const float titleH = std::max(18.0f, ImGui::GetTextLineHeight() + 6.0f);
+        const float barH = std::max(24.0f, ImGui::GetFrameHeight() + 4.0f);
+        const ImVec2 tMax(vMax.x, std::min(vMax.y, vMin.y + titleH));
+        dl->AddRectFilled(vMin, tMax, IM_COL32(20, 26, 36, 255));
+        dl->AddText(ImVec2(vMin.x + 6.0f, vMin.y + 3.0f), IM_COL32(225, 235, 250, 255), title.c_str());
+
+        const ImVec2 bMin(vMin.x, tMax.y);
+        const ImVec2 bMax(vMax.x, std::min(vMax.y, bMin.y + barH));
+        dl->AddRectFilled(bMin, bMax, IM_COL32(26, 32, 42, 255));
+
+        const ImVec2 dMin(vMin.x, bMax.y);
+        const ImVec2 dMax(vMax.x, vMax.y);
+        iso.lastIsoViewRect = SliceRect2f{ vMin.x, vMin.y, vMax.x, vMax.y };
+        iso.lastIsoCanvasRect = SliceRect2f{ dMin.x, dMin.y, dMax.x, dMax.y };
+
+        ImGui::PushID("iso_chart_bar");
+        ImGui::SetCursorScreenPos(ImVec2(bMin.x + 4.0f, bMin.y + 2.0f));
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(3.0f, 0.0f));
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(5.0f, 2.0f));
+        auto presetBtn = [&](const char* lbl, float yaw, float pitch, float dist) {
+          if (ImGui::SmallButton(lbl)) {
+            iso.resetChartCamera(yaw, pitch, dist);
+          }
+          ImGui::SameLine();
+        };
+        presetBtn("3D", -35.0f, 28.0f, 3.5f);
+        presetBtn("Top", 0.0f, 84.0f, 3.6f);
+        presetBtn("S", 0.0f, 8.0f, 3.5f);
+        presetBtn("W", -90.0f, 8.0f, 3.5f);
+        presetBtn("N", 180.0f, 8.0f, 3.5f);
+        presetBtn("E", 90.0f, 8.0f, 3.5f);
+
+        auto toggleChip = [&](const char* lbl, bool& flag) {
+          const bool wasOn = flag;
+          if (wasOn) {
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.20f, 0.45f, 0.72f, 1.0f));
+          }
+          if (ImGui::SmallButton(lbl)) {
+            flag = !flag;
+            if (&flag == &iso.chartShowFloorMap && flag) iso.floorDirty = true;
+          }
+          if (wasOn) {
+            ImGui::PopStyleColor();
+          }
+          ImGui::SameLine();
+        };
+        toggleChip("Floor", iso.chartShowFloorMap);
+        toggleChip("Grid", iso.chartShowGrid);
+        toggleChip("Light", iso.chartLightTheme);
+        ImGui::BeginDisabled(ps.volume == nullptr);
+        if (ImGui::SmallButton("Shell") && ps.volume) {
+          iso.applyAutoShellPreset(*ps.volume);
+        }
+        ImGui::EndDisabled();
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+          ImGui::SetTooltip("Auto-configure 3 nested shells from color key");
+        }
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Export...")) {
+          ImGui::OpenPopup("##iso_chart_export_menu");
+        }
+        if (ImGui::BeginPopup("##iso_chart_export_menu")) {
+          bool anyIsoTris = false;
+          for (int k = 0; k < kMaxIsoSurfaces; ++k) {
+            if (iso.slots[k].enabled && iso.slots[k].mesh.indices.size() >= 3) {
+              anyIsoTris = true;
+              break;
+            }
+          }
+          const bool canExportPng = iso.lastIsoCanvasRect.valid();
+          const bool canExportPy = (ps.volume != nullptr && anyIsoTris);
+          if (ImGui::MenuItem("Chart Screenshot (PNG)...", nullptr, false, canExportPng)) {
+            openIsoPngExportModal(pane);
+          }
+          if (ImGui::MenuItem("Python / Matplotlib 3D Figure (.py)...", nullptr, false, canExportPy)) {
+            openIsoPythonExportModal(pane);
+          }
+          ImGui::EndPopup();
+        }
+        ImGui::NewLine();
+        ImGui::PopStyleVar(2);
+        ImGui::PopID();
+
+        const int gw = std::max(1, static_cast<int>(dMax.x - dMin.x));
+        const int gh = std::max(1, static_cast<int>(dMax.y - dMin.y));
+        const ImVec2 dSize(static_cast<float>(gw), static_cast<float>(gh));
+        pane.isoChartFbo.ensureSize(gw, gh);
+
+        ImGui::SetCursorScreenPos(dMin);
+        ImGui::Image(pane.isoChartFbo.imguiTexId(), dSize, ImVec2(0, 1), ImVec2(1, 0));
+
+        ImGui::SetCursorScreenPos(dMin);
+        ImGui::InvisibleButton("##iso_chart_hit", dSize,
+                               ImGuiButtonFlags_MouseButtonLeft |
+                               ImGuiButtonFlags_MouseButtonRight |
+                               ImGuiButtonFlags_MouseButtonMiddle);
+        if (ImGui::BeginPopupContextItem("##iso_chart_ctx", ImGuiPopupFlags_MouseButtonRight)) {
+          bool anyIsoTris = false;
+          for (int k = 0; k < kMaxIsoSurfaces; ++k) {
+            if (iso.slots[k].enabled && iso.slots[k].mesh.indices.size() >= 3) {
+              anyIsoTris = true;
+              break;
+            }
+          }
+          if (ImGui::MenuItem("Export Chart Screenshot (PNG)...", nullptr, false, iso.lastIsoCanvasRect.valid())) {
+            openIsoPngExportModal(pane);
+          }
+          if (ImGui::MenuItem("Export to Python / Matplotlib (.py)...", nullptr, false,
+                              ps.volume != nullptr && anyIsoTris)) {
+            openIsoPythonExportModal(pane);
+          }
+          ImGui::Separator();
+          if (ImGui::MenuItem("Reset 3D View")) {
+            iso.resetChartCamera();
+          }
+          if (ImGui::MenuItem("Auto Shell", nullptr, false, ps.volume != nullptr) && ps.volume) {
+            iso.applyAutoShellPreset(*ps.volume);
+          }
+          if (ImGui::MenuItem("Paper Light Theme", nullptr, iso.chartLightTheme)) {
+            iso.chartLightTheme = !iso.chartLightTheme;
+          }
+          ImGui::EndPopup();
+        }
+        const bool hov = ImGui::IsItemHovered();
+        const bool act = ImGui::IsItemActive();
+        if (hov && (ImGui::IsMouseClicked(ImGuiMouseButton_Left) ||
+                    ImGui::IsMouseClicked(ImGuiMouseButton_Right) ||
+                    ImGui::IsMouseClicked(ImGuiMouseButton_Middle))) {
+          wantActivatePane = true;
+        }
+        if (hov && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+          iso.resetChartCamera();
+        }
+        if (hov && std::abs(io.MouseWheel) > 1e-5f) {
+          iso.chartDist = std::clamp(iso.chartDist * std::pow(0.90f, io.MouseWheel), 1.2f, 10.0f);
+        }
+        if (act && ImGui::IsMouseDragging(ImGuiMouseButton_Left, 0.0f)) {
+          iso.chartYawDeg += io.MouseDelta.x * 0.45f;
+          iso.chartPitchDeg = std::clamp(iso.chartPitchDeg + io.MouseDelta.y * 0.45f, -85.0f, 85.0f);
+          while (iso.chartYawDeg > 180.0f) iso.chartYawDeg -= 360.0f;
+          while (iso.chartYawDeg < -180.0f) iso.chartYawDeg += 360.0f;
+        } else if (act && (ImGui::IsMouseDragging(ImGuiMouseButton_Right, 2.0f) ||
+                           ImGui::IsMouseDragging(ImGuiMouseButton_Middle, 0.0f))) {
+          const float panScale = iso.chartDist * 0.0018f;
+          iso.chartPanX -= io.MouseDelta.x * panScale;
+          iso.chartPanY += io.MouseDelta.y * panScale;
+        }
+
+        // Projected 3D chart overlays (axes, altitude ticks, N marker, legend pill)
+        const IsoChartCameraFrame frame = iso.buildChartCamera(gw, gh);
+        const bool light = iso.chartLightTheme;
+        const ImU32 textCol = light ? IM_COL32(28, 34, 44, 240) : IM_COL32(215, 228, 242, 235);
+        const ImU32 subTextCol = light ? IM_COL32(75, 85, 100, 230) : IM_COL32(155, 175, 198, 220);
+        const ImU32 northCol = light ? IM_COL32(180, 40, 40, 245) : IM_COL32(255, 120, 100, 245);
+
+        dl->PushClipRect(dMin, dMax, true);
+
+        // Pick leftmost vertical cube edge for clean altitude ticks
+        const double hScale = myReadoutPrefs.englishUnits ? 3.280839895013123 : 1.0;
+        const char* hUnit = myReadoutPrefs.englishUnits ? "Kft" : "km";
+        const double dScale = myReadoutPrefs.englishUnits ? (1.0 / 1.852) : 1.0;
+        const char* dUnit = myReadoutPrefs.englishUnits ? "nmi" : "km";
+
+        const Vec3d cornersXY[4] = {
+          { -frame.hx, -frame.hy, 0.0 },
+          {  frame.hx, -frame.hy, 0.0 },
+          {  frame.hx,  frame.hy, 0.0 },
+          { -frame.hx,  frame.hy, 0.0 }
+        };
+        int bestEdge = 0;
+        float bestEdgeX = 1e9f;
+        for (int c = 0; c < 4; ++c) {
+          float sx = 0.0f, sy = 0.0f;
+          if (frame.projectPoint(cornersXY[c], dMin.x, dMin.y, dSize.x, dSize.y, sx, sy)) {
+            if (sx < bestEdgeX) {
+              bestEdgeX = sx;
+              bestEdge = c;
+            }
+          }
+        }
+        float topTickX = 0.0f, topTickY = 0.0f;
+        bool hasTopTick = false;
+        const ImU32 haloCol = light ? IM_COL32(250, 252, 255, 220) : IM_COL32(10, 14, 22, 220);
+        auto drawChartLabel = [&](float lx, float ly, ImU32 col, const char* txt) {
+          dl->AddText(ImVec2(lx - 1.0f, ly), haloCol, txt);
+          dl->AddText(ImVec2(lx + 1.0f, ly), haloCol, txt);
+          dl->AddText(ImVec2(lx, ly - 1.0f), haloCol, txt);
+          dl->AddText(ImVec2(lx, ly + 1.0f), haloCol, txt);
+          dl->AddText(ImVec2(lx, ly), col, txt);
+        };
+        float botTickY = 0.0f, topTickY2 = 0.0f;
+        const bool hasVertSpan =
+          frame.projectPoint(cornersXY[bestEdge], dMin.x, dMin.y, dSize.x, dSize.y, topTickX, botTickY) &&
+          frame.projectPoint(Vec3d(cornersXY[bestEdge].x, cornersXY[bestEdge].y, static_cast<double>(frame.hz)),
+                             dMin.x, dMin.y, dSize.x, dSize.y, topTickX, topTickY2);
+        const float vertSpanPx = hasVertSpan ? std::abs(botTickY - topTickY2) : 0.0f;
+        const float lineH = ImGui::GetTextLineHeight();
+        const bool drawAllTicks = (vertSpanPx >= lineH * 4.5f);
+        const bool drawEndTicks = (vertSpanPx >= lineH * 1.6f);
+
+        for (int t = 0; t <= 4; ++t) {
+          if (t > 0 && t < 4 && !drawAllTicks) continue;
+          if (!drawEndTicks && t != 4) continue;
+          const double f = static_cast<double>(t) / 4.0;
+          const Vec3d p(cornersXY[bestEdge].x, cornersXY[bestEdge].y, f * static_cast<double>(frame.hz));
+          float sx = 0.0f, sy = 0.0f;
+          if (frame.projectPoint(p, dMin.x, dMin.y, dSize.x, dSize.y, sx, sy)) {
+            char lbl[32];
+            const double val = (frame.loHKm + f * (frame.hiHKm - frame.loHKm)) * hScale;
+            std::snprintf(lbl, sizeof(lbl), "%.1f", val);
+            const ImVec2 sz = ImGui::CalcTextSize(lbl);
+            dl->AddLine(ImVec2(sx - 4.0f, sy), ImVec2(sx, sy), subTextCol, 1.0f);
+            drawChartLabel(sx - sz.x - 6.0f, sy - sz.y * 0.5f, textCol, lbl);
+            if (t == 4) {
+              topTickX = sx - sz.x * 0.5f - 6.0f;
+              topTickY = sy - sz.y * 0.5f;
+              hasTopTick = true;
+            }
+          }
+        }
+        if (hasTopTick) {
+          const ImVec2 sz = ImGui::CalcTextSize(hUnit);
+          drawChartLabel(topTickX - sz.x * 0.5f, topTickY - sz.y - 3.0f, subTextCol, hUnit);
+        }
+
+        // Front X & Y span labels
+        {
+          const double xEdgeY = (frame.eye.y >= 0.0) ? frame.hy : -frame.hy;
+          const double yEdgeX = (frame.eye.x >= 0.0) ? frame.hx : -frame.hx;
+          float ewX = -1000.0f, ewY = -1000.0f;
+          float sx = 0.0f, sy = 0.0f;
+          if (frame.projectPoint(Vec3d(0.0, xEdgeY * 1.24, 0.0), dMin.x, dMin.y, dSize.x, dSize.y, sx, sy)) {
+            char lbl[48];
+            std::snprintf(lbl, sizeof(lbl), "E-W: %.0f %s", frame.widthKm * dScale, dUnit);
+            const ImVec2 sz = ImGui::CalcTextSize(lbl);
+            drawChartLabel(sx - sz.x * 0.5f, sy - sz.y * 0.5f, subTextCol, lbl);
+            ewX = sx; ewY = sy;
+          }
+          if (frame.projectPoint(Vec3d(yEdgeX * 1.26, 0.0, 0.0), dMin.x, dMin.y, dSize.x, dSize.y, sx, sy)) {
+            char lbl[48];
+            std::snprintf(lbl, sizeof(lbl), "N-S: %.0f %s", frame.depthKm * dScale, dUnit);
+            const ImVec2 sz = ImGui::CalcTextSize(lbl);
+            drawChartLabel(sx - sz.x * 0.5f, sy - sz.y * 0.5f, subTextCol, lbl);
+          }
+          // Floor North indicator (skip if it would overlap the E-W label)
+          if (frame.projectPoint(Vec3d(0.0, static_cast<double>(frame.hy) * 1.18, 0.0),
+                                 dMin.x, dMin.y, dSize.x, dSize.y, sx, sy)) {
+            if (std::hypot(sx - ewX, sy - ewY) > 36.0f) {
+              const ImVec2 sz = ImGui::CalcTextSize("N");
+              drawChartLabel(sx - sz.x * 0.5f, sy - sz.y * 0.5f, northCol, "N");
+            }
+          }
+        }
+
+        // Top-right corner legend pill
+        {
+          const std::string units = (ps.volume && !ps.volume->units.empty()) ? ps.volume->units : "";
+          std::vector<int> activeSlots;
+          for (int s = kMaxIsoSurfaces - 1; s >= 0; --s) {
+            if (iso.slots[s].enabled) activeSlots.push_back(s);
+          }
+          const float legendLineH = ImGui::GetTextLineHeight() + 3.0f;
+          const float pad = 6.0f;
+          const float swatch = 10.0f;
+          float maxRowW = 0.0f;
+          char hdr[32];
+          std::snprintf(hdr, sizeof(hdr), "Z: %.1fx", iso.chartZScale);
+          maxRowW = std::max(maxRowW, ImGui::CalcTextSize(hdr).x);
+          for (int s : activeSlots) {
+            char lbl[64];
+            if (!units.empty()) {
+              std::snprintf(lbl, sizeof(lbl), "%.1f %s (%.0f%%)",
+                            iso.slots[s].isoValue, units.c_str(), iso.slots[s].opacity * 100.0f);
+            } else {
+              std::snprintf(lbl, sizeof(lbl), "%.1f (%.0f%%)",
+                            iso.slots[s].isoValue, iso.slots[s].opacity * 100.0f);
+            }
+            maxRowW = std::max(maxRowW, swatch + 5.0f + ImGui::CalcTextSize(lbl).x);
+          }
+          const float pillW = maxRowW + pad * 2.0f;
+          const float pillH = pad * 2.0f + static_cast<float>(activeSlots.size() + 1) * legendLineH;
+          const ImVec2 p0(dMax.x - pillW - 8.0f, dMin.y + 8.0f);
+          const ImVec2 p1(dMax.x - 8.0f, dMin.y + 8.0f + pillH);
+          const ImU32 pillBg = light ? IM_COL32(255, 255, 255, 215) : IM_COL32(14, 20, 30, 205);
+          const ImU32 pillBd = light ? IM_COL32(160, 170, 185, 220) : IM_COL32(90, 120, 155, 190);
+          dl->AddRectFilled(p0, p1, pillBg, 4.0f);
+          dl->AddRect(p0, p1, pillBd, 4.0f);
+          dl->AddText(ImVec2(p0.x + pad, p0.y + pad), subTextCol, hdr);
+          for (size_t ri = 0; ri < activeSlots.size(); ++ri) {
+            const int s = activeSlots[ri];
+            const float ry = p0.y + pad + static_cast<float>(ri + 1) * legendLineH;
+            const ImU32 swCol = IM_COL32(static_cast<int>(iso.slots[s].color[0] * 255.0f),
+                                         static_cast<int>(iso.slots[s].color[1] * 255.0f),
+                                         static_cast<int>(iso.slots[s].color[2] * 255.0f), 255);
+            dl->AddRectFilled(ImVec2(p0.x + pad, ry + 2.0f),
+                              ImVec2(p0.x + pad + swatch, ry + 2.0f + swatch), swCol, 2.0f);
+            dl->AddRect(ImVec2(p0.x + pad, ry + 2.0f),
+                        ImVec2(p0.x + pad + swatch, ry + 2.0f + swatch), pillBd, 2.0f);
+            char lbl[64];
+            if (!units.empty()) {
+              std::snprintf(lbl, sizeof(lbl), "%.1f %s (%.0f%%)",
+                            iso.slots[s].isoValue, units.c_str(), iso.slots[s].opacity * 100.0f);
+            } else {
+              std::snprintf(lbl, sizeof(lbl), "%.1f (%.0f%%)",
+                            iso.slots[s].isoValue, iso.slots[s].opacity * 100.0f);
+            }
+            dl->AddText(ImVec2(p0.x + pad + swatch + 5.0f, ry), textCol, lbl);
+          }
+        }
+
+        dl->PopClipRect();
+        dl->AddRect(dMin, dMax, light ? IM_COL32(140, 150, 165, 255) : IM_COL32(75, 110, 150, 255));
         if (ps.volumeLoading) {
           drawSliceLoadingBadge(dl, dMin, dMax, "Loading volume...");
         }

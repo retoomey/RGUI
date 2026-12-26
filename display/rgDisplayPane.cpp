@@ -489,7 +489,7 @@ void wg_App::drawDockSpaceAndPanes()
           if (!keyId.empty()) drawnMapKeys.push_back(keyId);
           keyMaps.push_back(cmPtr);
         }
-        if (pane.slice.needsVolume() &&
+        if ((pane.slice.needsVolume() || pane.iso.enabled) &&
             pane.slice.supportStatus == SliceSupportStatus::Supported &&
             pane.slice.volume && pane.slice.volume->colorMap) {
           const auto& vol = *pane.slice.volume;
@@ -558,6 +558,7 @@ void wg_App::drawDockSpaceAndPanes()
       const int leftViewCount = (pane.show2DTable ? 1 : 0) +
                                 (pane.slice.showVerticalSlice ? 1 : 0) +
                                 (pane.slice.showCappiView ? 1 : 0) +
+                                ((pane.iso.enabled && pane.iso.showChartPanel) ? 1 : 0) +
                                 (pane.slice.showPpiView ? 1 : 0) +
                                 (pane.slice.showVolumeDebug ? 1 : 0);
       const bool hasLeftCol = (leftViewCount > 0);
@@ -616,7 +617,14 @@ void wg_App::drawDockSpaceAndPanes()
           pane, pane.camera, pane.flatProjection, imgPos, imgSize, aspect, hovered);
       }
 
-      bool anyCameraDrag = vsliceHandledDrag;
+      bool isoHandledDrag = false;
+      if (!vsliceHandledDrag &&
+          (pane.iso.dragging || (sliceSupported && pane.iso.enabled && pane.iso.showBox))) {
+        isoHandledDrag = handleIsoBox3DWorldInteraction(
+          pane, pane.camera, pane.flatProjection, imgPos, imgSize, aspect, hovered);
+      }
+
+      bool anyCameraDrag = vsliceHandledDrag || isoHandledDrag;
       ReadoutPoint3D cursorPt;
       if (hovered) {
         if (ImGui::IsMouseClicked(ImGuiMouseButton_Left) ||
@@ -633,7 +641,7 @@ void wg_App::drawDockSpaceAndPanes()
         }
 
         bool cameraDragging = false;
-        if (!vsliceHandledDrag && ImGui::IsMouseDragging(ImGuiMouseButton_Left, 0.0f)) {
+        if (!vsliceHandledDrag && !isoHandledDrag && ImGui::IsMouseDragging(ImGuiMouseButton_Left, 0.0f)) {
           anyCameraDrag = true;
           cameraDragging = true;
           ImVec2 delta = io.MouseDelta;
@@ -746,6 +754,11 @@ void wg_App::drawDockSpaceAndPanes()
       // Draw VSlice 3D World arrow & handle controls (hidden if product does not support slicing)
       if (sliceSupported && pane.slice.showSliceLine) {
         drawVSlice3DWorldOverlay(pane, pane.camera, pane.flatProjection, dl, imgPos, imgSize, aspect);
+      }
+
+      // Draw Isosurface bounding box drag handles
+      if (sliceSupported && pane.iso.enabled && pane.iso.showBox) {
+        drawIsoBox3DWorldOverlay(pane, pane.camera, pane.flatProjection, dl, imgPos, imgSize, aspect);
       }
 
       // Bottom-right product caption matching bin/wg + Display Status Text preferences
@@ -1037,6 +1050,8 @@ void wg_App::drawDockSpaceAndPanes()
 
       pane.slice.lastVSliceViewRect = SliceRect2f{};
       pane.slice.lastVSliceDataRect = SliceRect2f{};
+      pane.iso.lastIsoViewRect = SliceRect2f{};
+      pane.iso.lastIsoCanvasRect = SliceRect2f{};
       if (hasLeftCol && leftColW > 0.0f) {
         bool leftActivate = false;
         drawLeftSubViewColumn(pane, tableLoaded, tableHeightLayerIdx, tblMin, tblMax, leftActivate,
@@ -1061,7 +1076,7 @@ void wg_App::drawDockSpaceAndPanes()
         if (splitHover && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
           pane.tableSplitFrac = 0.5f;
         }
-        const ImU32 sepCol = pane.slice.hasAnyLeftSubView()
+        const ImU32 sepCol = (pane.slice.hasAnyLeftSubView() || (pane.iso.enabled && pane.iso.showChartPanel))
           ? ((splitHover || splitActive) ? IM_COL32(210, 45, 45, 255) : IM_COL32(160, 35, 35, 255))
           : ((splitHover || splitActive) ? IM_COL32(160, 160, 175, 255) : IM_COL32(80, 80, 90, 255));
         dl->AddRectFilled(ImVec2(tblMax.x, tblMin.y), ImVec2(imgPos.x, tblMax.y), sepCol);
@@ -1169,9 +1184,14 @@ void wg_App::drawDockSpaceAndPanes()
         vsDr.valid() &&
         io.MousePos.x >= vsDr.x0 && io.MousePos.x <= vsDr.x1 &&
         io.MousePos.y >= vsDr.y0 && io.MousePos.y <= vsDr.y1;
+      const SliceRect2f& isoDr = pane.iso.lastIsoCanvasRect;
+      const bool overIsoChart =
+        isoDr.valid() &&
+        io.MousePos.x >= isoDr.x0 && io.MousePos.x <= isoDr.x1 &&
+        io.MousePos.y >= isoDr.y0 && io.MousePos.y <= isoDr.y1;
       const bool paneHovered = ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows) &&
                                ImGui::IsMouseHoveringRect(pane.lastContentMin, pane.lastContentMax);
-      if (paneHovered && !overVSlice2D && ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
+      if (paneHovered && !overVSlice2D && !overIsoChart && ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
         myRClickPressPaneId = pane.id;
         myRClickDragged = false;
         myRClickSimTime = effectivePaneSimTime(pane);

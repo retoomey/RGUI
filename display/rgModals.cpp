@@ -732,13 +732,17 @@ void wg_App::drawModals()
     ImGui::EndPopup();
   }
 
-  // Export VSlice Screenshot (PNG) Modal
+  // Export Tool Screenshot (PNG) Modal — shared by Vertical Slice and Isosurface Chart
+  const char* pngModalTitle = (myToolPngTarget == ToolPngTarget::Isosurface)
+    ? "Export Isosurface Screenshot"
+    : "Export VSlice Screenshot";
   if (myShowVSlicePngModal) {
-    ImGui::OpenPopup("Export VSlice Screenshot");
+    ImGui::OpenPopup(pngModalTitle);
     myShowVSlicePngModal = false;
   }
   ImGui::SetNextWindowPos(vp->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
-  if (ImGui::BeginPopupModal("Export VSlice Screenshot", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+  if (ImGui::BeginPopupModal(pngModalTitle, nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+    const bool isIsoTarget = (myToolPngTarget == ToolPngTarget::Isosurface);
     const DisplayPane* vsPane = nullptr;
     for (const auto& p : myPanes) {
       if (p.id == myVSlicePngPaneId) {
@@ -747,9 +751,13 @@ void wg_App::drawModals()
       }
     }
     if (myPlatform.isWebPlatform()) {
-      ImGui::TextDisabled("Triggers a browser PNG download of the 2D Vertical Slice.");
+      ImGui::TextDisabled(isIsoTarget
+                            ? "Triggers a browser PNG download of the 3D Isosurface Chart."
+                            : "Triggers a browser PNG download of the 2D Vertical Slice.");
     } else {
-      ImGui::TextUnformatted("Save 2D Vertical Slice screenshot as PNG (or .ppm):");
+      ImGui::TextUnformatted(isIsoTarget
+                               ? "Save 3D Isosurface Chart screenshot as PNG (or .ppm):"
+                               : "Save 2D Vertical Slice screenshot as PNG (or .ppm):");
     }
     ImGui::SetNextItemWidth(std::min(430.0f * s, vp->WorkSize.x * 0.75f));
     if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
@@ -758,31 +766,44 @@ void wg_App::drawModals()
                                                ImGuiInputTextFlags_EnterReturnsTrue);
 
     ImGui::Spacing();
-    ImGui::RadioButton("Full VSlice Panel (axes & labels)##vspng_full", &myVSlicePngRegion, 0);
-    ImGui::RadioButton("Data Area Only##vspng_data", &myVSlicePngRegion, 1);
+    if (isIsoTarget) {
+      ImGui::RadioButton("Chart Canvas Only (clean figure)##isopng_canvas", &myIsoPngRegion, 0);
+      ImGui::RadioButton("Full Panel (title & toolbar)##isopng_full", &myIsoPngRegion, 1);
+    } else {
+      ImGui::RadioButton("Full VSlice Panel (axes & labels)##vspng_full", &myVSlicePngRegion, 0);
+      ImGui::RadioButton("Data Area Only##vspng_data", &myVSlicePngRegion, 1);
 
-    if (myVSlicePngRegion == 0) {
-      ImGui::Indent(18.0f * s);
-      ImGui::Checkbox("Hide right height bar##vspng_noslider", &myVSlicePngHideHeightBar);
-      if (ImGui::IsItemHovered()) {
-        ImGui::SetTooltip("Crops out the interactive blue height slider on the right edge for cleaner figures.");
+      if (myVSlicePngRegion == 0) {
+        ImGui::Indent(18.0f * s);
+        ImGui::Checkbox("Hide right height bar##vspng_noslider", &myVSlicePngHideHeightBar);
+        if (ImGui::IsItemHovered()) {
+          ImGui::SetTooltip("Crops out the interactive blue height slider on the right edge for cleaner figures.");
+        }
+        ImGui::Unindent(18.0f * s);
       }
-      ImGui::Unindent(18.0f * s);
     }
 
     if (vsPane) {
-      const SliceRect2f& vr = vsPane->slice.lastVSliceViewRect;
-      const SliceRect2f& dr = vsPane->slice.lastVSliceDataRect;
       float w = 0.0f, h = 0.0f;
-      if (myVSlicePngRegion == 1 && dr.valid()) {
-        w = dr.x1 - dr.x0;
-        h = dr.y1 - dr.y0;
-      } else if (vr.valid()) {
-        const float rx1 = (myVSlicePngRegion == 0 && myVSlicePngHideHeightBar && dr.valid())
-                            ? std::min(vr.x1, dr.x1 + 4.0f)
-                            : vr.x1;
-        w = rx1 - vr.x0;
-        h = vr.y1 - vr.y0;
+      if (isIsoTarget) {
+        const SliceRect2f& rc = (myIsoPngRegion == 1) ? vsPane->iso.lastIsoViewRect : vsPane->iso.lastIsoCanvasRect;
+        if (rc.valid()) {
+          w = rc.x1 - rc.x0;
+          h = rc.y1 - rc.y0;
+        }
+      } else {
+        const SliceRect2f& vr = vsPane->slice.lastVSliceViewRect;
+        const SliceRect2f& dr = vsPane->slice.lastVSliceDataRect;
+        if (myVSlicePngRegion == 1 && dr.valid()) {
+          w = dr.x1 - dr.x0;
+          h = dr.y1 - dr.y0;
+        } else if (vr.valid()) {
+          const float rx1 = (myVSlicePngRegion == 0 && myVSlicePngHideHeightBar && dr.valid())
+                              ? std::min(vr.x1, dr.x1 + 4.0f)
+                              : vr.x1;
+          w = rx1 - vr.x0;
+          h = vr.y1 - vr.y0;
+        }
       }
       if (w > 1.0f && h > 1.0f) {
         ImGui::TextDisabled("Native capture size: %d x %d px (before DPI scaling)",
@@ -814,7 +835,11 @@ void wg_App::drawModals()
       } else {
         myPendingSnapshot.active = true;
         myPendingSnapshot.paneId = myVSlicePngPaneId;
-        if (myVSlicePngRegion == 1) {
+        if (isIsoTarget) {
+          myPendingSnapshot.region = (myIsoPngRegion == 1)
+            ? SnapshotRegion::IsoChartPanelFull
+            : SnapshotRegion::IsoChartCanvasOnly;
+        } else if (myVSlicePngRegion == 1) {
           myPendingSnapshot.region = SnapshotRegion::VSliceDataOnly;
         } else if (myVSlicePngHideHeightBar) {
           myPendingSnapshot.region = SnapshotRegion::VSlicePanelNoSlider;
@@ -982,6 +1007,148 @@ void wg_App::drawModals()
     }
     ImGui::SameLine();
     if (ImGui::Button("Cancel##vspy_cancel", ImVec2(modalBtnW("Cancel"), 0.0f))) {
+      ImGui::CloseCurrentPopup();
+    }
+    ImGui::EndPopup();
+  }
+
+  // Export Isosurface to Python / Matplotlib Modal
+  if (myShowIsoPyModal) {
+    ImGui::OpenPopup("Export Isosurface to Python / Matplotlib");
+    myShowIsoPyModal = false;
+  }
+  ImGui::SetNextWindowPos(vp->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+  if (ImGui::BeginPopupModal("Export Isosurface to Python / Matplotlib", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+    const DisplayPane* isoPane = nullptr;
+    for (const auto& p : myPanes) {
+      if (p.id == myIsoPyPaneId) {
+        isoPane = &p;
+        break;
+      }
+    }
+    if (myPlatform.isWebPlatform()) {
+      ImGui::TextDisabled("Downloads a self-contained 3D .py script (requires numpy + matplotlib).");
+    } else {
+      ImGui::TextUnformatted("Save self-contained Python/Matplotlib 3D script (.py):");
+    }
+    ImGui::SetNextItemWidth(std::min(430.0f * s, vp->WorkSize.x * 0.75f));
+    if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
+    const bool enterPressed = ImGui::InputText("Filename##isopy_file", myIsoPyPathBuf,
+                                               sizeof(myIsoPyPathBuf),
+                                               ImGuiInputTextFlags_EnterReturnsTrue);
+
+    ImGui::Spacing();
+    if (ImGui::BeginTable("##isopy_opts_tbl", 2, ImGuiTableFlags_None)) {
+      ImGui::TableSetupColumn("##isopy_lbl", ImGuiTableColumnFlags_WidthFixed, 130.0f * s);
+      ImGui::TableSetupColumn("##isopy_val", ImGuiTableColumnFlags_WidthStretch);
+
+      ImGui::TableNextRow();
+      ImGui::TableSetColumnIndex(0);
+      ImGui::AlignTextToFramePadding();
+      ImGui::TextUnformatted("Style:");
+      ImGui::TableSetColumnIndex(1);
+      static const char* kThemes[] = { "Paper (White Background)", "Screen (Dark Background)" };
+      ImGui::SetNextItemWidth(230.0f * s);
+      ImGui::Combo("##isopy_theme", &myIsoPyOpts.theme, kThemes, 2);
+
+      ImGui::TableNextRow();
+      ImGui::TableSetColumnIndex(0);
+      ImGui::AlignTextToFramePadding();
+      ImGui::TextUnformatted("Default Output:");
+      ImGui::TableSetColumnIndex(1);
+      static const char* kFmts[] = { "PNG (Raster)", "PDF (Vector)", "SVG (Vector)", "Interactive Window" };
+      ImGui::SetNextItemWidth(160.0f * s);
+      ImGui::Combo("##isopy_fmt", &myIsoPyOpts.defaultFormat, kFmts, 4);
+      if (myIsoPyOpts.defaultFormat == 0) {
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(76.0f * s);
+        ImGui::InputInt("DPI##isopy_dpi", &myIsoPyOpts.dpi, 0, 0);
+        myIsoPyOpts.dpi = std::clamp(myIsoPyOpts.dpi, 72, 1200);
+      }
+
+      ImGui::TableNextRow();
+      ImGui::TableSetColumnIndex(0);
+      ImGui::AlignTextToFramePadding();
+      ImGui::TextUnformatted("Figure Size (in):");
+      ImGui::TableSetColumnIndex(1);
+      ImGui::SetNextItemWidth(90.0f * s);
+      ImGui::InputFloat("W##isopy_fw", &myIsoPyOpts.figWidthIn, 0.0f, 0.0f, "%.1f");
+      ImGui::SameLine();
+      ImGui::SetNextItemWidth(90.0f * s);
+      ImGui::InputFloat("H##isopy_fh", &myIsoPyOpts.figHeightIn, 0.0f, 0.0f, "%.1f");
+      myIsoPyOpts.figWidthIn = std::clamp(myIsoPyOpts.figWidthIn, 2.0f, 24.0f);
+      myIsoPyOpts.figHeightIn = std::clamp(myIsoPyOpts.figHeightIn, 2.0f, 24.0f);
+
+      ImGui::TableNextRow();
+      ImGui::TableSetColumnIndex(0);
+      ImGui::AlignTextToFramePadding();
+      ImGui::TextUnformatted("Units:");
+      ImGui::TableSetColumnIndex(1);
+      int unitIdx = myIsoPyOpts.englishUnits ? 1 : 0;
+      static const char* kUnits[] = { "Metric (km)", "English (nmi / kft)" };
+      ImGui::SetNextItemWidth(170.0f * s);
+      if (ImGui::Combo("##isopy_units", &unitIdx, kUnits, 2)) {
+        myIsoPyOpts.englishUnits = (unitIdx == 1);
+      }
+
+      ImGui::TableNextRow();
+      ImGui::TableSetColumnIndex(0);
+      ImGui::AlignTextToFramePadding();
+      ImGui::TextUnformatted("Custom Title:");
+      ImGui::TableSetColumnIndex(1);
+      ImGui::SetNextItemWidth(260.0f * s);
+      ImGui::InputTextWithHint("##isopy_title_txt", "Auto (Source - Product + UTC)",
+                               myIsoPyTitleBuf, sizeof(myIsoPyTitleBuf));
+
+      ImGui::EndTable();
+    }
+
+    ImGui::Spacing();
+    if (ImGui::BeginTable("##isopy_chk_tbl", 2, ImGuiTableFlags_None)) {
+      ImGui::TableNextRow();
+      ImGui::TableSetColumnIndex(0);
+      ImGui::Checkbox("Floor composite map##isopy_floor", &myIsoPyOpts.includeFloorMap);
+      ImGui::TableSetColumnIndex(1);
+      ImGui::Checkbox("3D grid lines##isopy_grid", &myIsoPyOpts.includeGrid);
+
+      ImGui::TableNextRow();
+      ImGui::TableSetColumnIndex(0);
+      ImGui::Checkbox("Colorbar##isopy_cbar", &myIsoPyOpts.includeColorbar);
+      ImGui::TableSetColumnIndex(1);
+      ImGui::Checkbox("Shell legend##isopy_leg", &myIsoPyOpts.includeLegend);
+
+      ImGui::TableNextRow();
+      ImGui::TableSetColumnIndex(0);
+      ImGui::Checkbox("Title & box metadata##isopy_title", &myIsoPyOpts.includeMetadataTitle);
+      ImGui::EndTable();
+    }
+
+    if (isoPane) {
+      int activeShells = 0;
+      size_t totalTris = 0;
+      for (int k = 0; k < kMaxIsoSurfaces; ++k) {
+        if (isoPane->iso.slots[k].enabled && isoPane->iso.slots[k].mesh.indices.size() >= 3) {
+          ++activeShells;
+          totalTris += isoPane->iso.slots[k].mesh.indices.size() / 3;
+        }
+      }
+      ImGui::TextDisabled("Embedded geometry: %d active shell(s), %zu triangles", activeShells, totalTris);
+    }
+
+    if (!myIsoPyError.empty()) {
+      ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.35f, 1.0f), "%s", myIsoPyError.c_str());
+    }
+
+    ImGui::Spacing();
+    if (enterPressed || ImGui::Button("Export##isopy_export", ImVec2(modalBtnW("Export"), 0.0f))) {
+      if (!isoPane) {
+        myIsoPyError = "Source display pane is no longer open.";
+      } else if (executeIsoPythonExport(*isoPane, myIsoPyPathBuf, myIsoPyError)) {
+        ImGui::CloseCurrentPopup();
+      }
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Cancel##isopy_cancel", ImVec2(modalBtnW("Cancel"), 0.0f))) {
       ImGui::CloseCurrentPopup();
     }
     ImGui::EndPopup();

@@ -11,6 +11,7 @@
 #include "rgRenderer.h"
 #include "rgSnapshot.h"
 #include "rgTypes.h"
+#include "rgIsosurface.h"
 #include "rgVSlice.h"
 #include "rgVSliceExport.h"
 
@@ -206,6 +207,9 @@ struct DisplayPane
   std::vector<WorldOverlayLayer> overlays;
   int selectedOverlayIdx = 0;
   PaneSliceState slice;
+  IsoBoxState iso;
+  IsoGPU isoGpu;
+  PaneFBO isoChartFbo;
 
   bool showColorKey = true;
   bool show2DTable = false;
@@ -384,6 +388,10 @@ private:
   void retirePaneSliceResources(DisplayPane& pane);
   void setPaneShowVerticalSlice(DisplayPane& pane, bool show);
   void setPaneShowCappiView(DisplayPane& pane, bool show);
+  void setPaneShowIsosurface(DisplayPane& pane, bool show);
+  void fitIsoBoxToView(DisplayPane& pane);
+  void fitIsoBoxToVSlice(DisplayPane& pane);
+  void fitIsoBoxToVolume(DisplayPane& pane);
   void pinPaneToolsProduct(DisplayPane& pane, const std::string& sourceName,
                            const std::string& productName);
   void unpinPaneToolsProduct(DisplayPane& pane);
@@ -413,12 +421,17 @@ private:
                                   const ProductLayer* layer, const LoadedProduct* loaded) const;
   std::string calcDefaultSnapshotPath(const DisplayPane& pane) const;
   std::string calcDefaultVSliceExportPath(const DisplayPane& pane, const char* ext) const;
+  std::string calcDefaultToolExportPath(const DisplayPane& pane, const char* prefix, const char* ext) const;
   VSliceHighlight computePaneVSliceHighlight(const DisplayPane& pane,
                                              std::string* outLabel = nullptr) const;
   void openVSlicePngExportModal(const DisplayPane& pane);
   void openVSlicePythonExportModal(const DisplayPane& pane);
   bool executeVSlicePythonExport(const DisplayPane& pane, const std::string& path,
                                  std::string& outError);
+  void openIsoPngExportModal(const DisplayPane& pane);
+  void openIsoPythonExportModal(const DisplayPane& pane);
+  bool executeIsoPythonExport(const DisplayPane& pane, const std::string& path,
+                              std::string& outError);
   void drawPaneContextMenu(DisplayPane& pane, size_t paneIdx, int& pendingSwapIdx);
 
   void drawMainMenuBar();
@@ -464,6 +477,14 @@ private:
                                       const ImVec2& imgPos, const ImVec2& imgSize,
                                       double aspect, bool hovered);
   void drawVSlice3DWorldOverlay(const DisplayPane& pane,
+                                const wg_Camera& cam, bool flatMode,
+                                ImDrawList* dl, const ImVec2& imgPos,
+                                const ImVec2& imgSize, double aspect);
+  bool handleIsoBox3DWorldInteraction(DisplayPane& pane,
+                                      const wg_Camera& cam, bool flatMode,
+                                      const ImVec2& imgPos, const ImVec2& imgSize,
+                                      double aspect, bool hovered);
+  void drawIsoBox3DWorldOverlay(const DisplayPane& pane,
                                 const wg_Camera& cam, bool flatMode,
                                 ImDrawList* dl, const ImVec2& imgPos,
                                 const ImVec2& imgSize, double aspect);
@@ -631,7 +652,9 @@ private:
     FullPane = 0,
     VSlicePanelFull,
     VSlicePanelNoSlider,
-    VSliceDataOnly
+    VSliceDataOnly,
+    IsoChartCanvasOnly,
+    IsoChartPanelFull
   };
   struct PendingSnapshot
   {
@@ -644,10 +667,17 @@ private:
     std::string path;
     int framesDelay = 0;
   } myPendingSnapshot;
+  enum class ToolPngTarget : int
+  {
+    VSlice = 0,
+    Isosurface = 1
+  };
+  ToolPngTarget myToolPngTarget = ToolPngTarget::VSlice;
   bool myShowVSlicePngModal = false;
   int myVSlicePngPaneId = -1;
   char myVSlicePngPathBuf[512] = {};
   int myVSlicePngRegion = 0;
+  int myIsoPngRegion = 0;
   bool myVSlicePngHideHeightBar = true;
   bool myVSlicePngCustomSize = false;
   int myVSlicePngWidth = 1000;
@@ -659,6 +689,12 @@ private:
   char myVSlicePyTitleBuf[256] = {};
   VSlicePythonExportOptions myVSlicePyOpts;
   std::string myVSlicePyError;
+  bool myShowIsoPyModal = false;
+  int myIsoPyPaneId = -1;
+  char myIsoPyPathBuf[512] = {};
+  char myIsoPyTitleBuf[256] = {};
+  IsoPythonExportOptions myIsoPyOpts;
+  std::string myIsoPyError;
   bool myShowDeletePaneConfirm = false;
   int myDeletePaneId = -1;
   bool myShowCloseConfirmModal = false;

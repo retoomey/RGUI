@@ -103,6 +103,7 @@ add_library(rgui_core STATIC
   rgVSlice.cpp
   rgVSliceExport.cpp
   rgVSliceView.cpp
+  rgIsosurface.cpp
 )
 target_compile_features(rgui_core PUBLIC cxx_std_17)
 target_compile_options(rgui_core PRIVATE -Wno-unused-parameter)

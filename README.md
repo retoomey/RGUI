@@ -200,7 +200,7 @@ See `RGUIMAPS/README.txt` inside the extracted archive for full installation ins
 
 ## Third-Party Requirements and External Libraries
 
-- **RAPIO**: Core data I/O, colormaps, `RAPIOProgram`, and `WebServer` (from the sibling `RAPIO` installation).
+- **[RAPIO](https://github.com/retoomey/RAPIO)**: Core data I/O, colormaps, `RAPIOProgram`, and `WebServer` (from the sibling `RAPIO` installation).
 - **[SDL2](https://www.libsdl.org/)** (`release-2.30.10`): Cross-platform windowing, OpenGL/WebGL context creation, and input handling.
 - **[Sokol](https://github.com/floooh/sokol)**: Lightweight header-only graphics abstraction (`sokol_gfx`, `sokol_imgui`) targeting OpenGL 3.3 Core and WebGL2/GLES3.
 - **[Dear ImGui](https://github.com/ocornut/imgui)** (`v1.92.9b-docking`): Immediate-mode GUI with multi-pane docking support.
@@ -213,6 +213,8 @@ See `RGUIMAPS/README.txt` inside the extracted archive for full installation ins
 ![RGUI 2D Table and Reflectivity](images/rgui001.png?raw=true "RAPIO GUI 2D Table and KTLX Reflectivity")
 * RAPIO GUI (RGUI) showing a dynamic 2D and 3D Vertical Slice cross-section through the May 3, 1999 KTLX supercell
 ![RGUI Vertical Slice](images/rgui002.png?raw=true "RAPIO GUI 2D and 3D Vertical Slice")
+* RAPIO GUI (RGUI) showing a 3D Isosurface chart with nested translucent reflectivity shells, 2D composite floor map, and interactive bounding box over the May 4, 1999 KTLX supercell
+![RGUI 3D Isosurface](images/rgui007.png?raw=true "RAPIO GUI 3D Isosurface Chart and Bounding Box")
 * RAPIO GUI (RGUI) synchronized multi-pane view comparing May 4, 1999 KTLX Reflectivity and Velocity with linked cursor readouts
 ![RGUI Synchronized Multi-Pane View](images/rgui003.png?raw=true "RAPIO GUI Synchronized Reflectivity and Velocity Panes")
 * RAPIO GUI (RGUI) 3D Earth horizon view of May 4, 1999 KTLX Reflectivity with custom red theme, top color key, and HUD Loop Bar controls

@@ -1702,8 +1702,9 @@ std::string wg_App::calcDefaultSnapshotPath(const DisplayPane& pane) const
     winStr, timeStr, prodStr, subStr);
 }
 
-std::string wg_App::calcDefaultVSliceExportPath(const DisplayPane& pane, const char* ext) const
+std::string wg_App::calcDefaultToolExportPath(const DisplayPane& pane, const char* prefix, const char* ext) const
 {
+  const std::string pfx = (prefix && *prefix) ? prefix : "export";
   std::string prodStr;
   if (!pane.slice.boundSourceName.empty() && !pane.slice.boundProductName.empty()) {
     prodStr = pane.slice.boundSourceName + "_" + pane.slice.boundProductName;
@@ -1712,7 +1713,7 @@ std::string wg_App::calcDefaultVSliceExportPath(const DisplayPane& pane, const c
     const auto& pl = pane.products[pane.selectedProductIdx];
     prodStr = pl.sourceName + "_" + pl.productName;
   } else {
-    prodStr = "vslice";
+    prodStr = pfx;
   }
 
   std::string timeStr;
@@ -1726,8 +1727,13 @@ std::string wg_App::calcDefaultVSliceExportPath(const DisplayPane& pane, const c
   const std::string winStr = sanitizeToken(pane.title.empty() ? "win" : pane.title);
   const std::string extStr = (ext && *ext) ? ext : "png";
   return myPlatform.resolveNextSnapshotPath(
-    mySnapshotPrefs.directory, "vslice-%p-%t-%c." + extStr,
-    winStr, timeStr, prodStr, "vslice");
+    mySnapshotPrefs.directory, pfx + "-%p-%t-%c." + extStr,
+    winStr, timeStr, prodStr, pfx);
+}
+
+std::string wg_App::calcDefaultVSliceExportPath(const DisplayPane& pane, const char* ext) const
+{
+  return calcDefaultToolExportPath(pane, "vslice", ext);
 }
 
 VSliceHighlight wg_App::computePaneVSliceHighlight(const DisplayPane& pane,
@@ -1770,11 +1776,95 @@ VSliceHighlight wg_App::computePaneVSliceHighlight(const DisplayPane& pane,
 
 void wg_App::openVSlicePngExportModal(const DisplayPane& pane)
 {
+  myToolPngTarget = ToolPngTarget::VSlice;
   myVSlicePngPaneId = pane.id;
   const std::string defPath = calcDefaultVSliceExportPath(pane, "png");
   std::snprintf(myVSlicePngPathBuf, sizeof(myVSlicePngPathBuf), "%s", defPath.c_str());
   myVSlicePngError.clear();
   myShowVSlicePngModal = true;
+}
+
+void wg_App::openIsoPngExportModal(const DisplayPane& pane)
+{
+  myToolPngTarget = ToolPngTarget::Isosurface;
+  myVSlicePngPaneId = pane.id;
+  const std::string defPath = calcDefaultToolExportPath(pane, "isosurface", "png");
+  std::snprintf(myVSlicePngPathBuf, sizeof(myVSlicePngPathBuf), "%s", defPath.c_str());
+  myVSlicePngError.clear();
+  myShowVSlicePngModal = true;
+}
+
+void wg_App::openIsoPythonExportModal(const DisplayPane& pane)
+{
+  myIsoPyPaneId = pane.id;
+  const std::string defPath = calcDefaultToolExportPath(pane, "isosurface", "py");
+  std::snprintf(myIsoPyPathBuf, sizeof(myIsoPyPathBuf), "%s", defPath.c_str());
+  myIsoPyOpts.theme = pane.iso.chartLightTheme ? 0 : 1;
+  myIsoPyOpts.englishUnits = myReadoutPrefs.englishUnits;
+  myIsoPyOpts.includeFloorMap = pane.iso.chartShowFloorMap;
+  myIsoPyOpts.includeGrid = pane.iso.chartShowGrid;
+  myIsoPyError.clear();
+  myShowIsoPyModal = true;
+}
+
+bool wg_App::executeIsoPythonExport(const DisplayPane& pane, const std::string& path,
+                                    std::string& outError)
+{
+  outError.clear();
+  if (path.empty()) {
+    outError = "Filename cannot be empty.";
+    return false;
+  }
+  if (!pane.slice.volume || !pane.slice.volume->volume) {
+    outError = "No volumetric data is loaded for export.";
+    return false;
+  }
+
+  const SliceProbe& probe = sliceProbeForPane(pane);
+  const LoadedVolume& vol = *pane.slice.volume;
+
+  IsoPythonExportMeta meta;
+  meta.sourceName = !pane.slice.boundSourceName.empty() ? pane.slice.boundSourceName : vol.sourceName;
+  meta.productName = !pane.slice.boundProductName.empty() ? pane.slice.boundProductName : vol.productName;
+  const std::string dispProd = pane.slice.activeDisplayProductName(probe, myIsoPyOpts.englishUnits);
+  meta.displayProductName = dispProd.empty() ? meta.productName : myData.getShortName(dispProd);
+
+  if (pane.slice.boundRecord.time.getSecondsSinceEpoch() > 0) {
+    meta.timestampUtc = pane.slice.boundRecord.time.formatUTC("%Y-%m-%d %H:%M:%S UTC");
+  } else {
+    meta.timestampUtc = effectivePaneSimTime(pane).formatUTC("%Y-%m-%d %H:%M:%S UTC");
+  }
+
+  meta.units = (vol.colorMap && !vol.colorMap->unit.empty()) ? vol.colorMap->unit : vol.units;
+  meta.colormapName = vol.colorMapName;
+
+  std::string base = path;
+  const size_t slash = base.find_last_of("/\\");
+  if (slash != std::string::npos) base = base.substr(slash + 1);
+  if (base.size() > 3 && base.compare(base.size() - 3, 3, ".py") == 0) {
+    base.resize(base.size() - 3);
+  }
+  meta.suggestedFigureStem = base.empty() ? "isosurface_figure" : base;
+
+  myIsoPyOpts.customTitle = myIsoPyTitleBuf;
+
+  std::string script;
+  if (!generateIsoPythonScript(vol, pane.iso, meta, myIsoPyOpts, script, outError)) {
+    return false;
+  }
+
+  if (!myPlatform.saveTextFile(path, script, "text/x-python;charset=utf-8")) {
+    outError = "Failed to write file: " + path;
+    myStatusMessage = outError;
+    myStatusIsError = true;
+    myStatusMessageTimer = 3.5f;
+    return false;
+  }
+
+  myStatusMessage = "Exported Isosurface Python script to " + path;
+  myStatusIsError = false;
+  myStatusMessageTimer = 3.5f;
+  return true;
 }
 
 void wg_App::openVSlicePythonExportModal(const DisplayPane& pane)
@@ -1907,6 +1997,28 @@ void wg_App::processPendingSnapshot(int fbW, int fbH, float dpiScale)
         return;
       }
       rx0 = dr.x0; ry0 = dr.y0; rx1 = dr.x1; ry1 = dr.y1;
+      break;
+    }
+    case SnapshotRegion::IsoChartCanvasOnly: {
+      const SliceRect2f& dr = targetPane->iso.lastIsoCanvasRect;
+      if (!dr.valid()) {
+        myStatusMessage = "Failed to capture Isosurface: chart panel is not visible.";
+        myStatusIsError = true;
+        myStatusMessageTimer = 3.5f;
+        return;
+      }
+      rx0 = dr.x0; ry0 = dr.y0; rx1 = dr.x1; ry1 = dr.y1;
+      break;
+    }
+    case SnapshotRegion::IsoChartPanelFull: {
+      const SliceRect2f& vr = targetPane->iso.lastIsoViewRect;
+      if (!vr.valid()) {
+        myStatusMessage = "Failed to capture Isosurface: chart panel is not visible.";
+        myStatusIsError = true;
+        myStatusMessageTimer = 3.5f;
+        return;
+      }
+      rx0 = vr.x0; ry0 = vr.y0; rx1 = vr.x1; ry1 = vr.y1;
       break;
     }
     case SnapshotRegion::FullPane:
@@ -2260,6 +2372,27 @@ void wg_App::renderOffscreenPanes()
         pane.slice.getBorderColor(false, sl.borderColor);
         rp.vsliceSlices.push_back(sl);
       }
+      if (pane.iso.enabled) {
+        if (pane.iso.showWorldIso && !pane.flatProjection) {
+          for (int k = 0; k < kMaxIsoSurfaces; ++k) {
+            const auto& slot = pane.iso.slots[k];
+            const auto& slotGpu = pane.isoGpu.slots[k];
+            if (!slot.enabled || !slotGpu.valid || slotGpu.indexCount <= 0) continue;
+            RenderIsoSurface ri;
+            ri.gpu = &slotGpu;
+            ri.isoValue = slot.isoValue;
+            ri.color[0] = slot.color[0];
+            ri.color[1] = slot.color[1];
+            ri.color[2] = slot.color[2];
+            ri.color[3] = std::clamp(slot.opacity, 0.0f, 1.0f);
+            rp.isoSurfaces.push_back(ri);
+          }
+        }
+        if (pane.iso.showBox && pane.isoGpu.boxVbuf.id != SG_INVALID_ID &&
+            pane.isoGpu.boxVertCount > 0) {
+          rp.isoBox.gpu = &pane.isoGpu;
+        }
+      }
     }
 
     if (!pane.baseMap.url.empty()) {
@@ -2307,6 +2440,37 @@ void wg_App::renderOffscreenPanes()
     myRenderer.renderPane(pane.fbo, rp);
 
     // Secondary VSlice views (3D CAPPI Tracking View + optional flat PPI View)
+    if (sliceSupported && pane.iso.enabled && pane.iso.showChartPanel &&
+        pane.isoChartFbo.width > 0 && pane.isoChartFbo.height > 0) {
+      const IsoChartCameraFrame frame = pane.iso.buildChartCamera(pane.isoChartFbo.width,
+                                                                  pane.isoChartFbo.height);
+      RenderIsoChartParams chartRp;
+      chartRp.width = pane.isoChartFbo.width;
+      chartRp.height = pane.isoChartFbo.height;
+      chartRp.vpMat = frame.vpMat;
+      chartRp.eyePos = frame.eye;
+      chartRp.hx = frame.hx;
+      chartRp.hy = frame.hy;
+      chartRp.hz = frame.hz;
+      chartRp.lightTheme = pane.iso.chartLightTheme;
+      chartRp.showGrid = pane.iso.chartShowGrid;
+      chartRp.showFloorMap = pane.iso.chartShowFloorMap;
+      chartRp.floorGpu = &pane.isoGpu;
+      for (int k = 0; k < kMaxIsoSurfaces; ++k) {
+        const auto& slot = pane.iso.slots[k];
+        const auto& slotGpu = pane.isoGpu.chartSlots[k];
+        if (!slot.enabled || !slotGpu.valid || slotGpu.indexCount <= 0) continue;
+        RenderIsoSurface ri;
+        ri.gpu = &slotGpu;
+        ri.isoValue = slot.isoValue;
+        ri.color[0] = slot.color[0];
+        ri.color[1] = slot.color[1];
+        ri.color[2] = slot.color[2];
+        ri.color[3] = std::clamp(slot.opacity, 0.0f, 1.0f);
+        chartRp.surfaces.push_back(ri);
+      }
+      myRenderer.renderIsoChart(pane.isoChartFbo, chartRp);
+    }
     if (sliceSupported && pane.slice.showCappiView &&
         pane.slice.cappiFbo.width > 0 && pane.slice.cappiFbo.height > 0) {
       RenderPaneParams capRp;
