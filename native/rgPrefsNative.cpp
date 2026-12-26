@@ -944,6 +944,7 @@ bool wg_Prefs::load(const std::string& customPath, PrefState& outState)
             readAttrBool(w, "vslice_world", pw.showWorldVSlice);
             readAttrBool(w, "cappi_world", pw.showWorldCappi);
             readAttrBool(w, "vslice_depth_intersect", pw.vsliceDepthIntersect);
+            readAttrBool(w, "vslice_layer_overlay", pw.showVSliceLayerOverlay);
             float vsOp = pw.worldVSliceOpacity;
             if (readAttrFloat(w, "vslice_opacity", vsOp)) {
               pw.worldVSliceOpacity = std::clamp(vsOp, 0.1f, 1.0f);
@@ -994,6 +995,14 @@ bool wg_Prefs::load(const std::string& customPath, PrefState& outState)
                 float op = 1.0f;
                 if (readAttrFloat(obj, "opacity", op)) {
                   pp.opacity = std::clamp(op, 0.1f, 1.0f);
+                }
+                int hl = 0;
+                if (readAttrInt(obj, "height_layer", hl)) {
+                  pp.heightLayerIdx = std::max(0, hl);
+                }
+                int hs = 1;
+                if (readAttrInt(obj, "height_stride", hs)) {
+                  pp.heightLayerStride = std::clamp(hs, 1, 20);
                 }
                 const auto sp = fullName.find(' ');
                 if (sp != std::string::npos) {
@@ -1085,6 +1094,7 @@ bool wg_Prefs::save(const PrefState& state)
     we.put("<xmlattr>.vslice_world", w.showWorldVSlice ? 1 : 0);
     we.put("<xmlattr>.cappi_world", w.showWorldCappi ? 1 : 0);
     we.put("<xmlattr>.vslice_depth_intersect", w.vsliceDepthIntersect ? 1 : 0);
+    we.put("<xmlattr>.vslice_layer_overlay", w.showVSliceLayerOverlay ? 1 : 0);
     we.put("<xmlattr>.vslice_opacity", formatFloat(std::clamp(w.worldVSliceOpacity, 0.1f, 1.0f), "%.3f"));
     we.put("<xmlattr>.cappi_opacity", formatFloat(std::clamp(w.worldCappiOpacity, 0.1f, 1.0f), "%.3f"));
     we.put("<xmlattr>.slice_pin", w.slicePinProduct ? 1 : 0);
@@ -1135,6 +1145,12 @@ bool wg_Prefs::save(const PrefState& state)
       po.put("<xmlattr>.name", p.sourceName + " " + p.productName);
       po.put("<xmlattr>.only", p.only ? "true" : "false");
       po.put("<xmlattr>.opacity", formatFloat(std::clamp(p.opacity, 0.1f, 1.0f), "%.3f"));
+      if (p.heightLayerIdx > 0) {
+        po.put("<xmlattr>.height_layer", p.heightLayerIdx);
+      }
+      if (p.heightLayerStride > 1) {
+        po.put("<xmlattr>.height_stride", std::clamp(p.heightLayerStride, 1, 20));
+      }
       po.put("<xmlattr>.subtype", p.subtype);
       po.put("<xmlattr>.visible", p.visible ? "true" : "false");
       we.add_child("object", po);

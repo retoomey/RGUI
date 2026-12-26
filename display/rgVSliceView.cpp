@@ -322,24 +322,28 @@ void wg_App::drawVSlice3DWorldOverlay(const DisplayPane& pane,
   const unsigned int lineA = static_cast<unsigned int>(std::lround(lineOp * 255.0f));
   const ImU32 lineCol = IM_COL32(255, 255, 255, lineA);
 
-  // Draw curved surface arrow along Start -> End
-  constexpr int kSegs = 10;
-  const double dLon = [&]() {
-    double d = probe.endLon - probe.startLon;
-    while (d > 180.0) d -= 360.0;
-    while (d < -180.0) d += 360.0;
-    return d;
-  }();
-  const double dLat = probe.endLat - probe.startLat;
-  for (int s = 0; s < kSegs; ++s) {
-    const double t0 = static_cast<double>(s) / kSegs;
-    const double t1 = static_cast<double>(s + 1) / kSegs;
-    const Vec3d e0 = latLonHeightToECEF(probe.startLat + dLat * t0, probe.startLon + dLon * t0, 0.35);
-    const Vec3d e1 = latLonHeightToECEF(probe.startLat + dLat * t1, probe.startLon + dLon * t1, 0.35);
-    ImVec2 p0, p1;
-    if (projectECEFToScreen(cam, aspect, imgPos, imgSize, e0, p0) &&
-        projectECEFToScreen(cam, aspect, imgPos, imgSize, e1, p1)) {
-      dl->AddLine(p0, p1, lineCol, 2.0f);
+  // Draw curved surface arrow along Start -> End (skip when depth-tested 3D curtain draws its own ground border)
+  const bool worldCurtainDrawsGroundLine =
+    (!flatMode && pane.slice.showWorldVSlice && pane.slice.vsliceGpu.valid);
+  if (!worldCurtainDrawsGroundLine) {
+    constexpr int kSegs = 10;
+    const double dLon = [&]() {
+      double d = probe.endLon - probe.startLon;
+      while (d > 180.0) d -= 360.0;
+      while (d < -180.0) d += 360.0;
+      return d;
+    }();
+    const double dLat = probe.endLat - probe.startLat;
+    for (int s = 0; s < kSegs; ++s) {
+      const double t0 = static_cast<double>(s) / kSegs;
+      const double t1 = static_cast<double>(s + 1) / kSegs;
+      const Vec3d e0 = latLonHeightToECEF(probe.startLat + dLat * t0, probe.startLon + dLon * t0, 0.35);
+      const Vec3d e1 = latLonHeightToECEF(probe.startLat + dLat * t1, probe.startLon + dLon * t1, 0.35);
+      ImVec2 p0, p1;
+      if (projectECEFToScreen(cam, aspect, imgPos, imgSize, e0, p0) &&
+          projectECEFToScreen(cam, aspect, imgPos, imgSize, e1, p1)) {
+        dl->AddLine(p0, p1, lineCol, 2.0f);
+      }
     }
   }
 
@@ -465,6 +469,7 @@ bool wg_App::handleVSlice3DWorldInteraction(DisplayPane& pane,
 
 void wg_App::drawLeftSubViewColumn(DisplayPane& pane,
                                    const LoadedProduct* tableLoaded,
+                                   int tableHeightLayerIdx,
                                    const ImVec2& minPt, const ImVec2& maxPt,
                                    bool& wantActivatePane,
                                    ReadoutPoint3D& outHoverWorldPt,
@@ -540,6 +545,8 @@ void wg_App::drawLeftSubViewColumn(DisplayPane& pane,
                              "vs",
                              probe.draggingVSliceHeight, probe.vsliceHeightKm,
                              hChanged, hReleased, wantAct, dMin, dMax);
+        ps.lastVSliceViewRect = SliceRect2f{ vMin.x, vMin.y, vMax.x, vMax.y };
+        ps.lastVSliceDataRect = SliceRect2f{ dMin.x, dMin.y, dMax.x, dMax.y };
         if (wantAct) wantActivatePane = true;
         if (hChanged) {
           probe.touchVSliceGeom();
@@ -566,7 +573,21 @@ void wg_App::drawLeftSubViewColumn(DisplayPane& pane,
 
           ImGui::SetCursorScreenPos(dMin);
           ImGui::InvisibleButton("##vslice_2d_hit", dSize);
-          const bool hov = ImGui::IsItemHovered();
+          const bool rawHov = ImGui::IsItemHovered();
+          const bool itemActive = ImGui::IsItemActive();
+          if (ImGui::BeginPopupContextItem("##vslice_2d_ctx")) {
+            const bool canExportData = (ps.supportStatus == SliceSupportStatus::Supported &&
+                                        ps.volume && ps.volume->volume != nullptr);
+            const bool canCapturePng = canExportData && ps.lastVSliceViewRect.valid();
+            if (ImGui::MenuItem("Export VSlice Screenshot (PNG)...", nullptr, false, canCapturePng)) {
+              openVSlicePngExportModal(pane);
+            }
+            if (ImGui::MenuItem("Export Python / Matplotlib Figure (.py)...", nullptr, false, canExportData)) {
+              openVSlicePythonExportModal(pane);
+            }
+            ImGui::EndPopup();
+          }
+          const bool hov = rawHov && !ImGui::IsPopupOpen("##vslice_2d_ctx");
           if (hov && (ImGui::IsMouseClicked(ImGuiMouseButton_Left) ||
                       ImGui::IsMouseClicked(ImGuiMouseButton_Middle))) {
             wantActivatePane = true;
@@ -580,7 +601,7 @@ void wg_App::drawLeftSubViewColumn(DisplayPane& pane,
             ps.lastVSliceGeomGen = probe.vsliceGeomGen;
           }
 
-          if (ImGui::IsItemActive() && ImGui::IsMouseDragging(ImGuiMouseButton_Left, 0.0f)) {
+          if (itemActive && ImGui::IsMouseDragging(ImGuiMouseButton_Left, 0.0f)) {
             probe.draggingOrthoPan = true;
             if (std::abs(io.MouseDelta.x) > 0.0f || std::abs(io.MouseDelta.y) > 0.0f) {
               probe.panVSliceOrtho(io.MouseDelta.x, io.MouseDelta.y,
@@ -594,7 +615,7 @@ void wg_App::drawLeftSubViewColumn(DisplayPane& pane,
             ps.startRefinement(probe, false, 400, 240);
           }
 
-          if (ImGui::IsItemActive() && ImGui::IsMouseDragging(ImGuiMouseButton_Middle, 0.0f)) {
+          if (itemActive && ImGui::IsMouseDragging(ImGuiMouseButton_Middle, 0.0f)) {
             probe.draggingOrthoZoom = true;
             if (std::abs(io.MouseDelta.y) > 0.0f) {
               probe.zoomVSliceOrtho(io.MouseDelta.y, io.KeyShift);
@@ -629,6 +650,155 @@ void wg_App::drawLeftSubViewColumn(DisplayPane& pane,
                 outLocalSample = samp;
               }
             }
+          }
+
+          if (ps.showLayerOverlay) {
+            if (const ProductLayer* target = resolvePaneSliceTarget(pane); target && target->hasRecord) {
+            if (const LoadedProduct* lp = myData.getCachedProduct(target->sourceName, target->currentRecord)) {
+              if (lp->data.kind == RgProductData::Kind::LatLonHeightGrid && lp->data.heightGrid) {
+                const size_t k = lp->data.heightGrid->clampLayer(target->heightLayerIdx);
+                const double layerHKm = static_cast<double>(lp->data.heightGrid->heightsKm[k]);
+                if (probe.vsliceHeightKm > 1e-6 && layerHKm >= 0.0 && layerHKm <= probe.vsliceHeightKm) {
+                  const float frac = static_cast<float>(layerHKm / probe.vsliceHeightKm);
+                  const float y = dMax.y - frac * (dMax.y - dMin.y);
+                  dl->PushClipRect(dMin, dMax, true);
+                  const ImU32 cutCol = IM_COL32(64, 240, 255, 225);
+                  constexpr float kDash = 8.0f;
+                  constexpr float kGap = 5.0f;
+                  for (float x = dMin.x; x < dMax.x; x += kDash + kGap) {
+                    dl->AddLine(ImVec2(x, y), ImVec2(std::min(x + kDash, dMax.x), y), cutCol, 1.5f);
+                  }
+                  const std::string lbl = lp->data.heightGrid->formatLayerLabel(k, myReadoutPrefs.englishUnits);
+                  const ImVec2 lblSz = ImGui::CalcTextSize(lbl.c_str());
+                  const float padX = 5.0f, padY = 2.0f;
+                  const float pillW = lblSz.x + padX * 2.0f;
+                  const float pillH = lblSz.y + padY * 2.0f;
+                  const float pillX = std::max(dMin.x + 2.0f, dMax.x - pillW - 4.0f);
+                  const float pillY = std::clamp(y - pillH * 0.5f, dMin.y + 2.0f,
+                                                 std::max(dMin.y + 2.0f, dMax.y - pillH - 2.0f));
+                  dl->AddRectFilled(ImVec2(pillX, pillY), ImVec2(pillX + pillW, pillY + pillH),
+                                    IM_COL32(12, 24, 34, 215), 3.0f);
+                  dl->AddRect(ImVec2(pillX, pillY), ImVec2(pillX + pillW, pillY + pillH),
+                              cutCol, 3.0f);
+                  dl->AddText(ImVec2(pillX + padX, pillY + padY), IM_COL32(180, 248, 255, 255), lbl.c_str());
+                  dl->PopClipRect();
+                }
+              } else if (lp->data.kind == RgProductData::Kind::Radial && lp->data.radial &&
+                         probe.vsliceHeightKm > 1e-6) {
+                const RgRadialData& rs = *lp->data.radial;
+                const double minR = rs.distToFirstGateM * 0.001;
+                const double maxR = minR + static_cast<double>(rs.numGates) * rs.gateWidthKm;
+                const double maxH = probe.vsliceHeightKm;
+                constexpr int kSamples = 96;
+                bool valid[kSamples + 1];
+                double rawH[kSamples + 1];
+                for (int i = 0; i <= kSamples; ++i) {
+                  const double u = static_cast<double>(i) / static_cast<double>(kSamples);
+                  double lat = 0.0, lon = 0.0, dummyH = 0.0;
+                  if (probe.percentToVSliceLocation(u, 0.0, lat, lon, dummyH)) {
+                    valid[i] = evaluateRadialTiltHeightKm(rs.radarLocation, rs.elevationDeg,
+                                                          minR, maxR, lat, lon, rawH[i]);
+                  } else {
+                    valid[i] = false;
+                  }
+                }
+
+                const ImU32 cutCol = IM_COL32(64, 240, 255, 225);
+                constexpr float kDash = 8.0f;
+                constexpr float kGap = 5.0f;
+                constexpr float kPeriod = kDash + kGap;
+                float dashDist = 0.0f;
+                bool hasPrev = false;
+                double prevU1 = 0.0, prevH1 = 0.0;
+                bool drewAny = false;
+                ImVec2 anchorPt(dMin.x, dMax.y);
+
+                dl->PushClipRect(dMin, dMax, true);
+                for (int i = 0; i < kSamples; ++i) {
+                  if (!valid[i] || !valid[i + 1]) continue;
+                  double u0 = static_cast<double>(i) / static_cast<double>(kSamples);
+                  double u1 = static_cast<double>(i + 1) / static_cast<double>(kSamples);
+                  double h0 = rawH[i];
+                  double h1 = rawH[i + 1];
+                  if ((h0 < 0.0 && h1 < 0.0) || (h0 > maxH && h1 > maxH)) continue;
+                  const double dh = h1 - h0;
+                  if (std::abs(dh) > 1e-12) {
+                    if (h0 < 0.0) { const double t = (0.0 - h0) / dh; u0 += t * (u1 - u0); h0 = 0.0; }
+                    else if (h0 > maxH) { const double t = (maxH - h0) / dh; u0 += t * (u1 - u0); h0 = maxH; }
+                    const double dh2 = h1 - h0;
+                    if (std::abs(dh2) > 1e-12) {
+                      if (h1 < 0.0) { const double t = (0.0 - h0) / dh2; u1 = u0 + t * (u1 - u0); h1 = 0.0; }
+                      else if (h1 > maxH) { const double t = (maxH - h0) / dh2; u1 = u0 + t * (u1 - u0); h1 = maxH; }
+                    }
+                  }
+                  if (h0 < -1e-6 || h0 > maxH + 1e-6 || h1 < -1e-6 || h1 > maxH + 1e-6) continue;
+
+                  const bool continuous = hasPrev && std::abs(u0 - prevU1) < 1e-6 &&
+                                          std::abs(h0 - prevH1) < 1e-6;
+                  if (!continuous) dashDist = 0.0f;
+                  prevU1 = u1;
+                  prevH1 = h1;
+                  hasPrev = true;
+
+                  const ImVec2 p0(dMin.x + static_cast<float>(u0) * (dMax.x - dMin.x),
+                                  dMax.y - static_cast<float>(h0 / maxH) * (dMax.y - dMin.y));
+                  const ImVec2 p1(dMin.x + static_cast<float>(u1) * (dMax.x - dMin.x),
+                                  dMax.y - static_cast<float>(h1 / maxH) * (dMax.y - dMin.y));
+                  const float segLen = std::hypot(p1.x - p0.x, p1.y - p0.y);
+                  if (segLen > 1e-3f) {
+                    const float dx = (p1.x - p0.x) / segLen;
+                    const float dy = (p1.y - p0.y) / segLen;
+                    float s = 0.0f;
+                    while (s < segLen) {
+                      const float ph = std::fmod(dashDist + s, kPeriod);
+                      if (ph < kDash) {
+                        const float step = std::min(kDash - ph, segLen - s);
+                        dl->AddLine(ImVec2(p0.x + dx * s, p0.y + dy * s),
+                                    ImVec2(p0.x + dx * (s + step), p0.y + dy * (s + step)),
+                                    cutCol, 1.5f);
+                        s += step;
+                      } else {
+                        const float step = std::min(kPeriod - ph, segLen - s);
+                        s += step;
+                      }
+                    }
+                    dashDist += segLen;
+                  }
+
+                  if (!drewAny || p1.x >= anchorPt.x) {
+                    anchorPt = p1;
+                    drewAny = true;
+                  }
+                }
+
+                if (drewAny) {
+                  const double el = rs.elevationDeg;
+                  char lbl[32];
+                  if (std::abs(el * 10.0 - std::round(el * 10.0)) < 0.05) {
+                    std::snprintf(lbl, sizeof(lbl), "%.1f deg", el);
+                  } else {
+                    std::snprintf(lbl, sizeof(lbl), "%.2f deg", el);
+                  }
+                  const ImVec2 lblSz = ImGui::CalcTextSize(lbl);
+                  const float padX = 5.0f, padY = 2.0f;
+                  const float pillW = lblSz.x + padX * 2.0f;
+                  const float pillH = lblSz.y + padY * 2.0f;
+                  const float pillX = std::clamp(anchorPt.x - pillW - 4.0f,
+                                                 dMin.x + 4.0f,
+                                                 std::max(dMin.x + 4.0f, dMax.x - pillW - 4.0f));
+                  const float pillY = std::clamp(anchorPt.y - pillH * 0.5f,
+                                                 dMin.y + 2.0f,
+                                                 std::max(dMin.y + 2.0f, dMax.y - pillH - 2.0f));
+                  dl->AddRectFilled(ImVec2(pillX, pillY), ImVec2(pillX + pillW, pillY + pillH),
+                                    IM_COL32(12, 24, 34, 215), 3.0f);
+                  dl->AddRect(ImVec2(pillX, pillY), ImVec2(pillX + pillW, pillY + pillH),
+                              cutCol, 3.0f);
+                  dl->AddText(ImVec2(pillX + padX, pillY + padY), IM_COL32(180, 248, 255, 255), lbl);
+                }
+                dl->PopClipRect();
+              }
+            }
+          }
           }
 
           float bc[4];
@@ -858,7 +1028,7 @@ void wg_App::drawLeftSubViewColumn(DisplayPane& pane,
 
       case SubTable2D: {
         bool tblAct = false;
-        drawPaneTable2D(pane, tableLoaded, vMin, vMax, tblAct);
+        drawPaneTable2D(pane, tableLoaded, tableHeightLayerIdx, vMin, vMax, tblAct);
         if (tblAct) wantActivatePane = true;
         break;
       }

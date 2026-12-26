@@ -310,6 +310,7 @@ RgJsonValue prefsToJson(const PrefState& state)
       jw.set("showWorldVSlice", RgJsonValue::boolean(w.showWorldVSlice));
       jw.set("showWorldCappi", RgJsonValue::boolean(w.showWorldCappi));
       jw.set("vsliceDepthIntersect", RgJsonValue::boolean(w.vsliceDepthIntersect));
+      jw.set("showVSliceLayerOverlay", RgJsonValue::boolean(w.showVSliceLayerOverlay));
       jw.set("worldVSliceOpacity", RgJsonValue::number(std::clamp(w.worldVSliceOpacity, 0.1f, 1.0f)));
       jw.set("worldCappiOpacity", RgJsonValue::number(std::clamp(w.worldCappiOpacity, 0.1f, 1.0f)));
       jw.set("slicePinProduct", RgJsonValue::boolean(w.slicePinProduct));
@@ -345,6 +346,8 @@ RgJsonValue prefsToJson(const PrefState& state)
         jp.set("only", RgJsonValue::boolean(p.only));
         jp.set("legend", RgJsonValue::boolean(p.legend));
         jp.set("opacity", RgJsonValue::number(p.opacity));
+        jp.set("heightLayerIdx", RgJsonValue::integer(p.heightLayerIdx));
+        jp.set("heightLayerStride", RgJsonValue::integer(std::clamp(p.heightLayerStride, 1, 20)));
         prods.pushBack(std::move(jp));
       }
       jw.set("products", std::move(prods));
@@ -610,6 +613,7 @@ bool prefsFromJson(const RgJsonValue& root, PrefState& out)
       w.showWorldVSlice = jw.get("showWorldVSlice").asBool(w.showWorldVSlice);
       w.showWorldCappi = jw.get("showWorldCappi").asBool(w.showWorldCappi);
       w.vsliceDepthIntersect = jw.get("vsliceDepthIntersect").asBool(w.vsliceDepthIntersect);
+      w.showVSliceLayerOverlay = jw.get("showVSliceLayerOverlay").asBool(w.showVSliceLayerOverlay);
       w.worldVSliceOpacity = std::clamp(
         static_cast<float>(jw.get("worldVSliceOpacity").asDouble(w.worldVSliceOpacity)), 0.1f, 1.0f);
       w.worldCappiOpacity = std::clamp(
@@ -649,6 +653,8 @@ bool prefsFromJson(const RgJsonValue& root, PrefState& out)
           p.only = jp.get("only").asBool(false);
           p.legend = jp.get("legend").asBool(false);
           p.opacity = static_cast<float>(jp.get("opacity").asDouble(1.0));
+          p.heightLayerIdx = std::max(0, static_cast<int>(jp.get("heightLayerIdx").asInt(0)));
+          p.heightLayerStride = std::clamp(static_cast<int>(jp.get("heightLayerStride").asInt(1)), 1, 20);
           if (!p.sourceName.empty() && !p.productName.empty()) {
             w.products.push_back(std::move(p));
           }
@@ -799,6 +805,45 @@ bool RgWebPlatform::saveSnapshotRGBA(const std::string& path, int w, int h,
   return true;
 }
 
+bool RgWebPlatform::saveTextFile(const std::string& path,
+                                 const std::string& content,
+                                 const std::string& mimeType)
+{
+  std::string filename = path;
+  const size_t slash = filename.find_last_of("/\\");
+  if (slash != std::string::npos) {
+    filename = filename.substr(slash + 1);
+  }
+  if (filename.empty()) {
+    filename = "rgui-export.txt";
+  }
+
+  const std::string mime = mimeType.empty() ? "text/plain;charset=utf-8" : mimeType;
+
+  EM_ASM({
+    try {
+      var ptr = $0;
+      var len = $1;
+      var fname = UTF8ToString($2);
+      var mime = UTF8ToString($3);
+      var bytes = new Uint8Array(HEAPU8.buffer, ptr, len).slice();
+      var blob = new Blob([bytes], { type: mime });
+      var url = URL.createObjectURL(blob);
+      var a = document.createElement("a");
+      a.href = url;
+      a.download = fname;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(function() { URL.revokeObjectURL(url); }, 1000);
+    } catch (e) {
+      console.error("Text file download failed:", e);
+    }
+  }, content.data(), static_cast<int>(content.size()), filename.c_str(), mime.c_str());
+
+  return true;
+}
+
 std::string RgWebPlatform::resolveNextSnapshotPath(const std::string& /*directory*/,
                                                    const std::string& filenamePattern,
                                                    const std::string& winToken,
@@ -810,11 +855,12 @@ std::string RgWebPlatform::resolveNextSnapshotPath(const std::string& /*director
   char cBuf[16];
   std::snprintf(cBuf, sizeof(cBuf), "%d", mySnapCounter++);
   name = replaceAll(name, "%w", winToken.empty() ? "1" : winToken);
+  name = replaceAll(name, "%n", winToken.empty() ? "1" : winToken);
   name = replaceAll(name, "%t", timeToken.empty() ? "latest" : timeToken);
   name = replaceAll(name, "%p", prodToken.empty() ? "product" : prodToken);
   name = replaceAll(name, "%s", subToken.empty() ? "00.00" : subToken);
   name = replaceAll(name, "%c", cBuf);
-  if (name.size() < 4 || name.compare(name.size() - 4, 4, ".png") != 0) {
+  if (name.find('.') == std::string::npos) {
     name += ".png";
   }
   return name;

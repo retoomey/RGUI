@@ -206,12 +206,23 @@ void wg_App::drawProductsTab(DisplayPane* pane)
   }
 
   // Top status bar matching bin/wg: [1999 05/04 02:07:09 UTC] 01.45 [VCP 11]
+  const bool selIsLLHG = selLoaded &&
+                         selLoaded->data.kind == RgProductData::Kind::LatLonHeightGrid &&
+                         selLoaded->data.heightGrid &&
+                         !selLoaded->data.heightGrid->layers.empty();
   ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,
                       ImVec2(myUiMetrics.statusBarPadX, myUiMetrics.statusBarPadY));
   ImGui::BeginChild("##ctrl_status", ImVec2(0.0f, myUiMetrics.statusBarH), true, ImGuiWindowFlags_NoScrollbar);
   if (selLayer && selLayer->hasRecord) {
     std::string status = "[" + wg_DataManager::formatTimeFull(selLayer->currentTime) + "]";
-    if (!selLayer->subtype.empty()) status += " " + selLayer->subtype;
+    if (selIsLLHG) {
+      const auto& hg = *selLoaded->data.heightGrid;
+      const size_t k = hg.clampLayer(selLayer->heightLayerIdx);
+      status += " " + hg.formatLayerLabel(static_cast<int>(k), myReadoutPrefs.englishUnits);
+      status += " [Layer " + std::to_string(k + 1) + "/" + std::to_string(hg.layers.size()) + "]";
+    } else if (!selLayer->subtype.empty()) {
+      status += " " + selLayer->subtype;
+    }
     if (selLoaded) {
       if (!selLoaded->vcp.empty()) {
         status += " [VCP " + selLoaded->vcp + "]";
@@ -322,8 +333,75 @@ void wg_App::drawProductsTab(DisplayPane* pane)
     NavInfo nav = myData.computeNavInfo(selLayer->sourceName, selLayer->productName,
                                         selLayer->subtype, selLayer->currentTime);
     const RgTime paneSimTime = effectivePaneSimTime(*pane);
-
+    const bool engUnits = myReadoutPrefs.englishUnits;
     const ImGuiStyle& st = ImGui::GetStyle();
+
+    const RgHeightGridData* hgPtr = (selIsLLHG && selLoaded) ? selLoaded->data.heightGrid.get() : nullptr;
+    int hgCount = 0;
+    int hgCur = 0;
+    int hgStride = 1;
+    bool hgHasUp = false;
+    bool hgHasDown = false;
+    int hgUpIdx = 0;
+    int hgDownIdx = 0;
+
+    if (hgPtr) {
+      hgCount = static_cast<int>(hgPtr->layers.size());
+      hgCur = static_cast<int>(hgPtr->clampLayer(selLayer->heightLayerIdx));
+      hgStride = std::max(1, selLayer->heightLayerStride);
+      hgHasUp = (hgCur + 1 < hgCount);
+      hgHasDown = (hgCur > 0);
+      hgUpIdx = hgHasUp ? std::min(hgCount - 1, hgCur + hgStride) : -1;
+      hgDownIdx = hgHasDown ? std::max(0, hgCur - hgStride) : -1;
+
+      const float rowW = ImGui::GetContentRegionAvail().x;
+      const float stepLabelW = ImGui::CalcTextSize("Step").x + st.ItemInnerSpacing.x;
+      const float stepComboW = std::max(54.0f * myUiMetrics.textScale, ImGui::CalcTextSize("5x").x + 28.0f * myUiMetrics.textScale);
+      const float layerLabelW = ImGui::CalcTextSize("Layer").x + st.ItemInnerSpacing.x;
+      const float sliderW = std::max(80.0f, rowW - layerLabelW - stepLabelW - stepComboW - st.ItemSpacing.x * 2.0f);
+
+      ImGui::AlignTextToFramePadding();
+      ImGui::TextUnformatted("Layer");
+      ImGui::SameLine(0.0f, st.ItemInnerSpacing.x);
+      char layerFmt[64];
+      std::snprintf(layerFmt, sizeof(layerFmt), "%d/%d (%s)",
+                    hgCur + 1, hgCount, hgPtr->formatLayerLabel(hgCur, engUnits).c_str());
+      int editIdx = hgCur;
+      ImGui::SetNextItemWidth(sliderW);
+      if (ImGui::SliderInt("##llhg_layer", &editIdx, 0, std::max(0, hgCount - 1), layerFmt)) {
+        setLayerHeightIndex(*pane, pane->selectedProductIdx, editIdx, true);
+        hgCur = static_cast<int>(hgPtr->clampLayer(selLayer->heightLayerIdx));
+        hgHasUp = (hgCur + 1 < hgCount);
+        hgHasDown = (hgCur > 0);
+        hgUpIdx = hgHasUp ? std::min(hgCount - 1, hgCur + hgStride) : -1;
+        hgDownIdx = hgHasDown ? std::max(0, hgCur - hgStride) : -1;
+      }
+      if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("Drag or Ctrl+Click to jump to a 3D height layer");
+      }
+
+      ImGui::SameLine();
+      ImGui::AlignTextToFramePadding();
+      ImGui::TextUnformatted("Step");
+      ImGui::SameLine(0.0f, st.ItemInnerSpacing.x);
+      static const int kStrideVals[] = { 1, 2, 3, 5 };
+      static const char* kStrideLabels[] = { "1x", "2x", "3x", "5x" };
+      int strideChoice = 0;
+      for (int si = 0; si < 4; ++si) {
+        if (hgStride == kStrideVals[si]) { strideChoice = si; break; }
+      }
+      ImGui::SetNextItemWidth(stepComboW);
+      if (ImGui::Combo("##llhg_step", &strideChoice, kStrideLabels, 4)) {
+        selLayer->heightLayerStride = kStrideVals[strideChoice];
+        hgStride = selLayer->heightLayerStride;
+        hgUpIdx = hgHasUp ? std::min(hgCount - 1, hgCur + hgStride) : -1;
+        hgDownIdx = hgHasDown ? std::max(0, hgCur - hgStride) : -1;
+      }
+      if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("Subsample step when navigating height layers with Up/Down controls or shortcuts");
+      }
+    }
+
     const float availH = ImGui::GetContentRegionAvail().y;
     const float fitBtnH = std::floor((availH - st.CellPadding.y * 8.0f) / 4.0f);
     const float btnH = std::max(myUiMetrics.frameH, std::min(myUiMetrics.navBtnH, fitBtnH));
@@ -354,30 +432,68 @@ void wg_App::drawProductsTab(DisplayPane* pane)
              (res.isOld ? " is in a previous volume" : " is in the current volume");
     };
 
+    auto gotoLatestAndHeight = [&](int targetIdx) {
+      if (!hgPtr || targetIdx < 0 || targetIdx >= hgCount) return;
+      const double targetKm = static_cast<double>(hgPtr->heightsKm[static_cast<size_t>(targetIdx)]);
+      selLayer->heightLayerIdx = targetIdx;
+      selLayer->targetHeightKm = targetKm;
+      selLayer->hasTargetHeightKm = true;
+      if (nav.latestTime.valid) {
+        gotoRecord(*pane, pane->selectedProductIdx, nav.latestTime.entry, NavKind::Time);
+      }
+      if (pane->selectedProductIdx >= 0 && pane->selectedProductIdx < static_cast<int>(pane->products.size())) {
+        setLayerHeightIndex(*pane, pane->selectedProductIdx, targetIdx, true);
+      }
+    };
+
     if (ImGui::BeginTable("##nav_4x4", 4, ImGuiTableFlags_SizingStretchSame)) {
       // Row 1: [ ] | [nextSubtype] | [ ] | [latestNextSubtype]
       ImGui::TableNextRow();
       ImGui::TableSetColumnIndex(1);
-      std::string nextSubText = nav.nextSubtype.valid ? nav.nextSubtype.entry.subtype : "None";
-      std::string nextSubTip = nav.nextSubtype.valid
-        ? ("Higher elevation: " + wg_DataManager::formatTimeFull(nav.nextSubtype.entry.time) +
-           " " + nav.nextSubtype.entry.subtype)
-        : "Higher elevation (None)";
-      if (drawNavIconButton("##ns", myIcons, IconId::NavUp, nextSubText.c_str(), btnSz,
-                            nav.nextSubtype.valid, navIconSz, nextSubTip.c_str()) &&
-          nav.nextSubtype.valid) {
-        gotoRecord(*pane, pane->selectedProductIdx, nav.nextSubtype.entry, NavKind::SubUp);
+      if (hgPtr) {
+        std::string nextSubText = hgHasUp ? hgPtr->formatLayerLabel(hgUpIdx, engUnits) : "None";
+        std::string nextSubTip = hgHasUp
+          ? ("Higher height layer: " + nextSubText + " (L" + std::to_string(hgUpIdx + 1) + "/" + std::to_string(hgCount) +
+             ", step " + std::to_string(hgStride) + "x)")
+          : "Higher height layer (None)";
+        if (drawNavIconButton("##ns", myIcons, IconId::NavUp, nextSubText.c_str(), btnSz,
+                              hgHasUp, navIconSz, nextSubTip.c_str()) && hgHasUp) {
+          setLayerHeightIndex(*pane, pane->selectedProductIdx, hgUpIdx, true);
+        }
+      } else {
+        std::string nextSubText = nav.nextSubtype.valid ? nav.nextSubtype.entry.subtype : "None";
+        std::string nextSubTip = nav.nextSubtype.valid
+          ? ("Higher elevation: " + wg_DataManager::formatTimeFull(nav.nextSubtype.entry.time) +
+             " " + nav.nextSubtype.entry.subtype)
+          : "Higher elevation (None)";
+        if (drawNavIconButton("##ns", myIcons, IconId::NavUp, nextSubText.c_str(), btnSz,
+                              nav.nextSubtype.valid, navIconSz, nextSubTip.c_str()) &&
+            nav.nextSubtype.valid) {
+          gotoRecord(*pane, pane->selectedProductIdx, nav.nextSubtype.entry, NavKind::SubUp);
+        }
       }
 
       ImGui::TableSetColumnIndex(3);
-      std::string lNextText = nav.latestNextSubtype.valid ? nav.latestNextSubtype.entry.subtype : "None";
-      std::string lNextTip = formatLatestSubTip(nav.latestNextSubtype, "Latest higher elevation (None)");
-      IconId lNextIcon = (nav.latestNextSubtype.valid && nav.latestNextSubtype.isOld)
-        ? IconId::ProdNavLatestOld : IconId::ProdNavLatest;
-      if (drawGreenBtn("##lns", lNextIcon, lNextText.c_str(),
-                       nav.latestNextSubtype.valid, nav.latestNextSubtype.isOld,
-                       btnSz, lNextTip.c_str())) {
-        gotoRecord(*pane, pane->selectedProductIdx, nav.latestNextSubtype.entry, NavKind::SubUpLatest);
+      if (hgPtr) {
+        const bool lOk = hgHasUp && selLayer->hasRecord;
+        std::string lNextText = lOk ? hgPtr->formatLayerLabel(hgUpIdx, engUnits) : "None";
+        std::string lNextTip = lOk
+          ? ("Latest time at " + lNextText + " (L" + std::to_string(hgUpIdx + 1) + "/" + std::to_string(hgCount) + ")")
+          : "Latest higher height layer (None)";
+        if (drawGreenBtn("##lns", IconId::ProdNavLatest, lNextText.c_str(),
+                         lOk, false, btnSz, lNextTip.c_str()) && lOk) {
+          gotoLatestAndHeight(hgUpIdx);
+        }
+      } else {
+        std::string lNextText = nav.latestNextSubtype.valid ? nav.latestNextSubtype.entry.subtype : "None";
+        std::string lNextTip = formatLatestSubTip(nav.latestNextSubtype, "Latest higher elevation (None)");
+        IconId lNextIcon = (nav.latestNextSubtype.valid && nav.latestNextSubtype.isOld)
+          ? IconId::ProdNavLatestOld : IconId::ProdNavLatest;
+        if (drawGreenBtn("##lns", lNextIcon, lNextText.c_str(),
+                         nav.latestNextSubtype.valid, nav.latestNextSubtype.isOld,
+                         btnSz, lNextTip.c_str())) {
+          gotoRecord(*pane, pane->selectedProductIdx, nav.latestNextSubtype.entry, NavKind::SubUpLatest);
+        }
       }
 
       // Row 2: [prevTime] | [Sync / Synced] | [nextTime] | [latestTime]
@@ -441,26 +557,50 @@ void wg_App::drawProductsTab(DisplayPane* pane)
       }
 
       ImGui::TableSetColumnIndex(1);
-      std::string prevSubText = nav.prevSubtype.valid ? nav.prevSubtype.entry.subtype : "None";
-      std::string prevSubTip = nav.prevSubtype.valid
-        ? ("Lower elevation: " + wg_DataManager::formatTimeFull(nav.prevSubtype.entry.time) +
-           " " + nav.prevSubtype.entry.subtype)
-        : "Lower elevation (None)";
-      if (drawNavIconButton("##ps", myIcons, IconId::NavDown, prevSubText.c_str(), btnSz,
-                            nav.prevSubtype.valid, navIconSz, prevSubTip.c_str()) &&
-          nav.prevSubtype.valid) {
-        gotoRecord(*pane, pane->selectedProductIdx, nav.prevSubtype.entry, NavKind::SubDown);
+      if (hgPtr) {
+        std::string prevSubText = hgHasDown ? hgPtr->formatLayerLabel(hgDownIdx, engUnits) : "None";
+        std::string prevSubTip = hgHasDown
+          ? ("Lower height layer: " + prevSubText + " (L" + std::to_string(hgDownIdx + 1) + "/" + std::to_string(hgCount) +
+             ", step " + std::to_string(hgStride) + "x)")
+          : "Lower height layer (None)";
+        if (drawNavIconButton("##ps", myIcons, IconId::NavDown, prevSubText.c_str(), btnSz,
+                              hgHasDown, navIconSz, prevSubTip.c_str()) && hgHasDown) {
+          setLayerHeightIndex(*pane, pane->selectedProductIdx, hgDownIdx, true);
+        }
+      } else {
+        std::string prevSubText = nav.prevSubtype.valid ? nav.prevSubtype.entry.subtype : "None";
+        std::string prevSubTip = nav.prevSubtype.valid
+          ? ("Lower elevation: " + wg_DataManager::formatTimeFull(nav.prevSubtype.entry.time) +
+             " " + nav.prevSubtype.entry.subtype)
+          : "Lower elevation (None)";
+        if (drawNavIconButton("##ps", myIcons, IconId::NavDown, prevSubText.c_str(), btnSz,
+                              nav.prevSubtype.valid, navIconSz, prevSubTip.c_str()) &&
+            nav.prevSubtype.valid) {
+          gotoRecord(*pane, pane->selectedProductIdx, nav.prevSubtype.entry, NavKind::SubDown);
+        }
       }
 
       ImGui::TableSetColumnIndex(3);
-      std::string lPrevText = nav.latestPrevSubtype.valid ? nav.latestPrevSubtype.entry.subtype : "None";
-      std::string lPrevTip = formatLatestSubTip(nav.latestPrevSubtype, "Latest lower elevation (None)");
-      IconId lPrevIcon = (nav.latestPrevSubtype.valid && nav.latestPrevSubtype.isOld)
-        ? IconId::ProdNavLatestOld : IconId::ProdNavLatest;
-      if (drawGreenBtn("##lps", lPrevIcon, lPrevText.c_str(),
-                       nav.latestPrevSubtype.valid, nav.latestPrevSubtype.isOld,
-                       btnSz, lPrevTip.c_str())) {
-        gotoRecord(*pane, pane->selectedProductIdx, nav.latestPrevSubtype.entry, NavKind::SubDownLatest);
+      if (hgPtr) {
+        const bool lOk = hgHasDown && selLayer->hasRecord;
+        std::string lPrevText = lOk ? hgPtr->formatLayerLabel(hgDownIdx, engUnits) : "None";
+        std::string lPrevTip = lOk
+          ? ("Latest time at " + lPrevText + " (L" + std::to_string(hgDownIdx + 1) + "/" + std::to_string(hgCount) + ")")
+          : "Latest lower height layer (None)";
+        if (drawGreenBtn("##lps", IconId::ProdNavLatest, lPrevText.c_str(),
+                         lOk, false, btnSz, lPrevTip.c_str()) && lOk) {
+          gotoLatestAndHeight(hgDownIdx);
+        }
+      } else {
+        std::string lPrevText = nav.latestPrevSubtype.valid ? nav.latestPrevSubtype.entry.subtype : "None";
+        std::string lPrevTip = formatLatestSubTip(nav.latestPrevSubtype, "Latest lower elevation (None)");
+        IconId lPrevIcon = (nav.latestPrevSubtype.valid && nav.latestPrevSubtype.isOld)
+          ? IconId::ProdNavLatestOld : IconId::ProdNavLatest;
+        if (drawGreenBtn("##lps", lPrevIcon, lPrevText.c_str(),
+                         nav.latestPrevSubtype.valid, nav.latestPrevSubtype.isOld,
+                         btnSz, lPrevTip.c_str())) {
+          gotoRecord(*pane, pane->selectedProductIdx, nav.latestPrevSubtype.entry, NavKind::SubDownLatest);
+        }
       }
 
       // Row 4: [Loop] | [baseSubtype] | [ ] | [latestBaseSubtype]
@@ -482,26 +622,50 @@ void wg_App::drawProductsTab(DisplayPane* pane)
       }
 
       ImGui::TableSetColumnIndex(1);
-      std::string baseSubText = nav.baseSubtype.valid ? nav.baseSubtype.entry.subtype : "None";
-      std::string baseSubTip = nav.baseSubtype.valid
-        ? ("Lowest elevation: " + wg_DataManager::formatTimeFull(nav.baseSubtype.entry.time) +
-           " " + nav.baseSubtype.entry.subtype)
-        : "Lowest elevation (None)";
-      if (drawNavIconButton("##bs", myIcons, IconId::NavBase, baseSubText.c_str(), btnSz,
-                            nav.baseSubtype.valid, navIconSz, baseSubTip.c_str()) &&
-          nav.baseSubtype.valid) {
-        gotoRecord(*pane, pane->selectedProductIdx, nav.baseSubtype.entry, NavKind::SubBase);
+      if (hgPtr) {
+        const bool hasBase = (hgCount > 0);
+        std::string baseSubText = hasBase ? hgPtr->formatLayerLabel(0, engUnits) : "None";
+        std::string baseSubTip = hasBase
+          ? ("Lowest height layer: " + baseSubText + " (L1/" + std::to_string(hgCount) + ")")
+          : "Lowest height layer (None)";
+        if (drawNavIconButton("##bs", myIcons, IconId::NavBase, baseSubText.c_str(), btnSz,
+                              hasBase, navIconSz, baseSubTip.c_str()) && hasBase) {
+          setLayerHeightIndex(*pane, pane->selectedProductIdx, 0, true);
+        }
+      } else {
+        std::string baseSubText = nav.baseSubtype.valid ? nav.baseSubtype.entry.subtype : "None";
+        std::string baseSubTip = nav.baseSubtype.valid
+          ? ("Lowest elevation: " + wg_DataManager::formatTimeFull(nav.baseSubtype.entry.time) +
+             " " + nav.baseSubtype.entry.subtype)
+          : "Lowest elevation (None)";
+        if (drawNavIconButton("##bs", myIcons, IconId::NavBase, baseSubText.c_str(), btnSz,
+                              nav.baseSubtype.valid, navIconSz, baseSubTip.c_str()) &&
+            nav.baseSubtype.valid) {
+          gotoRecord(*pane, pane->selectedProductIdx, nav.baseSubtype.entry, NavKind::SubBase);
+        }
       }
 
       ImGui::TableSetColumnIndex(3);
-      std::string lBaseText = nav.latestBaseSubtype.valid ? nav.latestBaseSubtype.entry.subtype : "None";
-      std::string lBaseTip = formatLatestSubTip(nav.latestBaseSubtype, "Latest lowest elevation (None)");
-      IconId lBaseIcon = (nav.latestBaseSubtype.valid && nav.latestBaseSubtype.isOld)
-        ? IconId::ProdNavLatestOld : IconId::ProdNavLatest;
-      if (drawGreenBtn("##lbs", lBaseIcon, lBaseText.c_str(),
-                       nav.latestBaseSubtype.valid, nav.latestBaseSubtype.isOld,
-                       btnSz, lBaseTip.c_str())) {
-        gotoRecord(*pane, pane->selectedProductIdx, nav.latestBaseSubtype.entry, NavKind::SubBaseLatest);
+      if (hgPtr) {
+        const bool lOk = (hgCount > 0) && selLayer->hasRecord;
+        std::string lBaseText = lOk ? hgPtr->formatLayerLabel(0, engUnits) : "None";
+        std::string lBaseTip = lOk
+          ? ("Latest time at " + lBaseText + " (L1/" + std::to_string(hgCount) + ")")
+          : "Latest lowest height layer (None)";
+        if (drawGreenBtn("##lbs", IconId::ProdNavLatest, lBaseText.c_str(),
+                         lOk, false, btnSz, lBaseTip.c_str()) && lOk) {
+          gotoLatestAndHeight(0);
+        }
+      } else {
+        std::string lBaseText = nav.latestBaseSubtype.valid ? nav.latestBaseSubtype.entry.subtype : "None";
+        std::string lBaseTip = formatLatestSubTip(nav.latestBaseSubtype, "Latest lowest elevation (None)");
+        IconId lBaseIcon = (nav.latestBaseSubtype.valid && nav.latestBaseSubtype.isOld)
+          ? IconId::ProdNavLatestOld : IconId::ProdNavLatest;
+        if (drawGreenBtn("##lbs", lBaseIcon, lBaseText.c_str(),
+                         nav.latestBaseSubtype.valid, nav.latestBaseSubtype.isOld,
+                         btnSz, lBaseTip.c_str())) {
+          gotoRecord(*pane, pane->selectedProductIdx, nav.latestBaseSubtype.entry, NavKind::SubBaseLatest);
+        }
       }
 
       ImGui::EndTable();
@@ -1234,6 +1398,11 @@ void wg_App::drawFeaturesToolsSubTab(DisplayPane& pane)
       if (ImGui::IsItemHovered()) {
         ImGui::SetTooltip("Depth-intersect 3D slices with radar scans and CAPPI planes. Uncheck to draw 3D VSlice on top.");
       }
+      sameLineIfFits(chkW("Layer Line"));
+      ImGui::Checkbox("Layer Line##vw_vs_layer", &pane.slice.showLayerOverlay);
+      if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("Show the active height layer (LatLonHeightGrid) or elevation tilt curve (RadialSet) on the 2D Vertical Slice and 3D curtain.");
+      }
       const float opSliderW = std::min(115.0f * myUiMetrics.textScale, std::max(64.0f, propAvail * 0.25f));
       sameLineIfFits(opSliderW + st.ItemInnerSpacing.x + ImGui::CalcTextSize("3D Opacity").x);
       ImGui::SetNextItemWidth(opSliderW);
@@ -1259,6 +1428,35 @@ void wg_App::drawFeaturesToolsSubTab(DisplayPane& pane)
         probe.vsliceHeightKm = std::clamp(static_cast<double>(hDisp) / hScale, probe.minHeightKm, probe.maxHeightKm);
         probe.touchVSliceGeom();
         myDataResPrefs.vsliceLastHeightKm = static_cast<float>(probe.vsliceHeightKm);
+      }
+
+      sameLineIfFits(btnW("Export..."));
+      if (ImGui::Button("Export...##vw_vs_export")) {
+        ImGui::OpenPopup("##vslice_export_menu");
+      }
+      if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("Export the Vertical Slice as a PNG screenshot or publication-ready Python/Matplotlib script.");
+      }
+      if (ImGui::BeginPopup("##vslice_export_menu")) {
+        const bool canExportData = (probe.mode == VSliceMode::LineFinished &&
+                                    pane.slice.supportStatus == SliceSupportStatus::Supported &&
+                                    pane.slice.volume && pane.slice.volume->volume != nullptr);
+        const bool canCapturePng = canExportData &&
+                                   pane.slice.showVerticalSlice &&
+                                   pane.slice.lastVSliceViewRect.valid();
+        if (ImGui::MenuItem("VSlice Screenshot (PNG)...", nullptr, false, canCapturePng)) {
+          openVSlicePngExportModal(pane);
+        }
+        if (!canCapturePng && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+          ImGui::SetTooltip("Enable 2D Panel and draw a transect line on a volumetric product first.");
+        }
+        if (ImGui::MenuItem("Python / Matplotlib Figure (.py)...", nullptr, false, canExportData)) {
+          openVSlicePythonExportModal(pane);
+        }
+        if (!canExportData && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+          ImGui::SetTooltip("Draw a transect line on a loaded volumetric product first.");
+        }
+        ImGui::EndPopup();
       }
 
       if (probe.mode == VSliceMode::LineFinished) {

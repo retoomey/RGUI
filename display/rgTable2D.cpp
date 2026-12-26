@@ -75,7 +75,7 @@ const LoadedProduct* wg_App::findPaneTableProduct(const DisplayPane& pane,
   return nullptr;
 }
 
-void wg_App::drawPaneTable2D(DisplayPane& pane, const LoadedProduct* loaded,
+void wg_App::drawPaneTable2D(DisplayPane& pane, const LoadedProduct* loaded, int heightLayerIdx,
                              const ImVec2& minPt, const ImVec2& maxPt, bool& wantActivatePane)
 {
   wantActivatePane = false;
@@ -143,7 +143,7 @@ void wg_App::drawPaneTable2D(DisplayPane& pane, const LoadedProduct* loaded,
       initC = 0;
     }
     size_t camR = 0, camC = 0;
-    if (latLonToProductCell(pane.camera.latDeg(), pane.camera.lonDeg(), *loaded, camR, camC)) {
+    if (latLonToProductCell(pane.camera.latDeg(), pane.camera.lonDeg(), *loaded, camR, camC, heightLayerIdx)) {
       initR = camR;
       initC = camC;
     }
@@ -197,7 +197,7 @@ void wg_App::drawPaneTable2D(DisplayPane& pane, const LoadedProduct* loaded,
 
     if (needExternalSync) {
       double pinRF = 0.0, pinCF = 0.0;
-      if (latLonToProductFracCell(targetLat, targetLon, *loaded, pinRF, pinCF)) {
+      if (latLonToProductFracCell(targetLat, targetLon, *loaded, pinRF, pinCF, heightLayerIdx)) {
         pane.table2D.trackedRowF = std::clamp(pinRF, 0.0, static_cast<double>(numRows));
         pane.table2D.trackedColF = std::clamp(pinCF, 0.0, static_cast<double>(numCols));
         pane.table2D.trackedRow = static_cast<size_t>(std::clamp(
@@ -284,7 +284,7 @@ void wg_App::drawPaneTable2D(DisplayPane& pane, const LoadedProduct* loaded,
           if (isLocked) {
             double cellLat = 0.0, cellLon = 0.0;
             if (productCellToLatLon(*loaded, static_cast<size_t>(rIdx), static_cast<size_t>(cIdx),
-                                    pane.flatProjection, cellLat, cellLon)) {
+                                    pane.flatProjection, cellLat, cellLon, nullptr, heightLayerIdx)) {
               if (tMode == TableTrackMode::Location) {
                 pane.table2D.pinLat = std::clamp(cellLat, -90.0, 90.0);
                 pane.table2D.pinLon = std::clamp(cellLon, -180.0, 180.0);
@@ -333,7 +333,8 @@ void wg_App::drawPaneTable2D(DisplayPane& pane, const LoadedProduct* loaded,
 
       double newLat = 0.0, newLon = 0.0;
       if (productFracCellToLatLon(*loaded, pane.table2D.trackedRowF, pane.table2D.trackedColF,
-                                  pane.flatProjection, newLat, newLon)) {
+                                  pane.flatProjection, newLat, newLon, nullptr, heightLayerIdx,
+                                  std::clamp(myDisplayPrefs.heightScale, 1, 20))) {
         if (tMode == TableTrackMode::Camera) {
           pane.camera.setLatLon(newLat, newLon);
           syncOtherCameras(pane);
@@ -362,7 +363,7 @@ void wg_App::drawPaneTable2D(DisplayPane& pane, const LoadedProduct* loaded,
   pane.table2D.hasVisibleRange = true;
 
   const RgRadialData* rs = (loaded->data.kind == RgProductData::Kind::Radial) ? loaded->data.radial.get() : nullptr;
-  const RgGridData* llg = (loaded->data.kind == RgProductData::Kind::LatLonGrid) ? loaded->data.grid.get() : nullptr;
+  const RgGridData* llg = loaded->data.activeGrid(heightLayerIdx);
 
   const double rsDistFirst = rs ? (rs->distToFirstGateM * 0.001) : 0.0;
   const double rsGateW = rs ? rs->gateWidthKm : 0.0;

@@ -251,6 +251,23 @@ struct RgGridData
   double sampleLatLon(double latDeg, double lonDeg) const;
 };
 
+struct RgHeightGridData
+{
+  RgLLH origin;
+  double latSpacingDeg = 0.0;
+  double lonSpacingDeg = 0.0;
+  size_t numLayers = 0;
+  size_t numLats = 0;
+  size_t numLons = 0;
+  std::vector<float> heightsKm;                    // sorted ascending, size == numLayers
+  std::vector<std::shared_ptr<RgGridData>> layers; // size == numLayers, each has origin.heightKm = heightsKm[k]
+
+  size_t clampLayer(int idx) const;
+  const RgGridData* layerGrid(int idx) const;
+  int nearestLayerForHeightKm(double targetKm) const;
+  std::string formatLayerLabel(int idx, bool englishUnits = false) const;
+};
+
 void computeLatLonGridLines(const RgGridData& llg, int spacingMode, int divisions, float stepDeg,
                             std::vector<double>& outLats, std::vector<double>& outLons);
 
@@ -259,8 +276,9 @@ struct RgProductData
   enum class Kind
   {
     None = 0,
-    Radial,
-    LatLonGrid
+    Radial = 1,
+    LatLonGrid = 2,
+    LatLonHeightGrid = 3
   };
 
   Kind kind = Kind::None;
@@ -272,13 +290,31 @@ struct RgProductData
 
   std::shared_ptr<RgRadialData> radial;
   std::shared_ptr<RgGridData> grid;
+  std::shared_ptr<RgHeightGridData> heightGrid;
   std::shared_ptr<RgColorMap> colorMap;
   RgUnitTransform colorMapUnitConv;
 
   bool isValid() const
   {
     return (kind == Kind::Radial && radial != nullptr) ||
-           (kind == Kind::LatLonGrid && grid != nullptr);
+           (kind == Kind::LatLonGrid && grid != nullptr) ||
+           (kind == Kind::LatLonHeightGrid && heightGrid != nullptr && !heightGrid->layers.empty());
+  }
+
+  const RgGridData* activeGrid(int heightLayerIdx = 0) const
+  {
+    if (kind == Kind::LatLonGrid) {
+      return grid.get();
+    }
+    if (kind == Kind::LatLonHeightGrid && heightGrid) {
+      return heightGrid->layerGrid(heightLayerIdx);
+    }
+    return nullptr;
+  }
+
+  bool isGridLike() const
+  {
+    return activeGrid(0) != nullptr;
   }
 };
 

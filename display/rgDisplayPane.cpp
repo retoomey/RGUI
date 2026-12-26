@@ -327,6 +327,7 @@ void wg_App::drawDockSpaceAndPanes()
     float tableW = 0.0f;
     float vpH = 0.0f;
     const LoadedProduct* tableLoaded = nullptr;
+    int tableHeightLayerIdx = 0;
     bool hovered = false;
     bool dragging = false;
     ReadoutPoint3D cursorPt;
@@ -550,7 +551,9 @@ void wg_App::drawDockSpaceAndPanes()
       const float vpW = std::max(winAvail.x - leftKeyW - rightKeyW, 1.0f);
       const float vpH = std::max(winAvail.y - topOffset - bottomKeyH - loopBarH, 1.0f);
 
-      const LoadedProduct* tableLoaded = findPaneTableProduct(pane);
+      const ProductLayer* tableLayer = nullptr;
+      const LoadedProduct* tableLoaded = findPaneTableProduct(pane, &tableLayer);
+      const int tableHeightLayerIdx = tableLayer ? tableLayer->heightLayerIdx : 0;
 
       const int leftViewCount = (pane.show2DTable ? 1 : 0) +
                                 (pane.slice.showVerticalSlice ? 1 : 0) +
@@ -679,8 +682,10 @@ void wg_App::drawDockSpaceAndPanes()
         size_t hitRow = 0, hitCol = 0;
         double hitLat = 0.0, hitLon = 0.0;
         if (!anyCameraDrag && tableLoaded && tableLoaded->data.isValid()) {
+          const int hs = std::clamp(myDisplayPrefs.heightScale, 1, 20);
           const bool pickedCell = pickProductCell(pane.camera, nx, ny, aspect, *tableLoaded,
-                                                  pane.flatProjection, hitRow, hitCol, hitLat, hitLon);
+                                                  pane.flatProjection, hitRow, hitCol, hitLat, hitLon,
+                                                  tableHeightLayerIdx, hs);
           if (pickedCell && pane.show2DTable &&
               pane.table2D.trackMode == TableTrackMode::Mouse && tableW > 0.0f) {
             size_t tRows = 0, tCols = 0;
@@ -704,13 +709,14 @@ void wg_App::drawDockSpaceAndPanes()
         }
 
         if (!anyCameraDrag) {
+          const int hs = std::clamp(myDisplayPrefs.heightScale, 1, 20);
           bool hitVSlicePlane = false;
           if (sliceSupported && pane.slice.showWorldVSlice && !pane.flatProjection &&
               probe.mode == VSliceMode::LineFinished) {
             Vec3d rOrg, rDir, vEcef;
             double vLat = 0.0, vLon = 0.0, vHt = 0.0;
             if (pane.camera.screenRay(nx, ny, aspect, rOrg, rDir) &&
-                probe.intersectRayWithVSlicePlane(rOrg, rDir, vLat, vLon, vHt, vEcef)) {
+                probe.intersectRayWithVSlicePlane(rOrg, rDir, vLat, vLon, vHt, vEcef, hs)) {
               cursorPt.valid = true;
               cursorPt.latDeg = vLat;
               cursorPt.lonDeg = vLon;
@@ -725,9 +731,12 @@ void wg_App::drawDockSpaceAndPanes()
                shouldProductShow(pane, static_cast<size_t>(pane.selectedProductIdx)))
                 ? selLoaded
                 : nullptr;
+            const int cursorLayerIdx = selShowingLoaded
+              ? (selLayer ? selLayer->heightLayerIdx : 0)
+              : tableHeightLayerIdx;
             computePaneCursor3D(pane.camera, nx, ny, aspect,
                                 selShowingLoaded ? selShowingLoaded : tableLoaded,
-                                pane.flatProjection, cursorPt);
+                                pane.flatProjection, cursorPt, cursorLayerIdx, hs);
           }
         }
       }
@@ -825,8 +834,9 @@ void wg_App::drawDockSpaceAndPanes()
         }
       }
       if (pane.showLatLonGrid && myLatLonGridPrefs.showLabels) {
-        if (const LoadedProduct* llgLp = resolvePaneLatLonGridProduct(pane)) {
-          const RgGridData& llg = *llgLp->data.grid;
+        int llgLayerIdx = 0;
+        if (const LoadedProduct* llgLp = resolvePaneLatLonGridProduct(pane, &llgLayerIdx)) {
+          const RgGridData& llg = *llgLp->data.activeGrid(llgLayerIdx);
           std::vector<double> latLines;
           std::vector<double> lonLines;
           computeLatLonGridLines(llg, myLatLonGridPrefs.spacingMode,
@@ -837,7 +847,8 @@ void wg_App::drawDockSpaceAndPanes()
             const double maxLat = latLines.back();
             const double minLon = lonLines.front();
             const double maxLon = lonLines.back();
-            const double htKm = pane.flatProjection ? 0.45 : std::max(0.45, llg.origin.heightKm + 0.45);
+            const double hs = static_cast<double>(std::clamp(myDisplayPrefs.heightScale, 1, 20));
+            const double htKm = pane.flatProjection ? 0.45 : (std::max(0.25, llg.origin.heightKm * hs) + 0.15);
 
             const double latStepApprox = (latLines.size() >= 2)
               ? std::abs(latLines[1] - latLines[0])
@@ -1024,9 +1035,11 @@ void wg_App::drawDockSpaceAndPanes()
       ReadoutPoint3D vsLocalPt;
       ProductReadoutSample vsLocalSample;
 
+      pane.slice.lastVSliceViewRect = SliceRect2f{};
+      pane.slice.lastVSliceDataRect = SliceRect2f{};
       if (hasLeftCol && leftColW > 0.0f) {
         bool leftActivate = false;
-        drawLeftSubViewColumn(pane, tableLoaded, tblMin, tblMax, leftActivate,
+        drawLeftSubViewColumn(pane, tableLoaded, tableHeightLayerIdx, tblMin, tblMax, leftActivate,
                               vsHoverWorldPt, vsHasLocalRo, vsLocalScreenPt,
                               vsLocalClipMin, vsLocalClipMax, vsLocalPrefix,
                               vsLocalPt, vsLocalSample);
@@ -1061,7 +1074,9 @@ void wg_App::drawDockSpaceAndPanes()
         const double targetLat = isCamTrack ? pane.camera.latDeg() : pane.table2D.pinLat;
         const double targetLon = isCamTrack ? pane.camera.lonDeg() : pane.table2D.pinLon;
         const Vec3d pinEcef = productSurfaceECEFAtLatLon(tableLoaded, targetLat,
-                                                         targetLon, pane.flatProjection);
+                                                         targetLon, pane.flatProjection,
+                                                         tableHeightLayerIdx,
+                                                         std::clamp(myDisplayPrefs.heightScale, 1, 20));
         ImVec2 pPt;
         if (projectECEFToScreen(pane.camera, aspect, imgPos, imgSize, pinEcef, pPt)) {
           dl->PushClipRect(imgPos, ImVec2(imgPos.x + imgSize.x, imgPos.y + imgSize.y), true);
@@ -1086,7 +1101,7 @@ void wg_App::drawDockSpaceAndPanes()
       if (imgSize.x >= 4.0f && imgSize.y >= 4.0f) {
         const ReadoutPoint3D& effCursor = (hovered && cursorPt.valid) ? cursorPt : vsHoverWorldPt;
         readoutFrames.push_back({
-          i, dl, imgPos, imgSize, aspect, tableW, tableH, tableLoaded,
+          i, dl, imgPos, imgSize, aspect, tableW, tableH, tableLoaded, tableHeightLayerIdx,
           hovered || vsHasLocalRo, anyCameraDrag, effCursor,
           vsHasLocalRo, vsLocalScreenPt, vsLocalClipMin, vsLocalClipMax,
           vsLocalPrefix, vsLocalPt, vsLocalSample, statusTextReservedH
@@ -1149,9 +1164,14 @@ void wg_App::drawDockSpaceAndPanes()
       }
 
       // Unified right-click context menu linked to whichever pane the mouse is hovering over
+      const SliceRect2f& vsDr = pane.slice.lastVSliceDataRect;
+      const bool overVSlice2D =
+        vsDr.valid() &&
+        io.MousePos.x >= vsDr.x0 && io.MousePos.x <= vsDr.x1 &&
+        io.MousePos.y >= vsDr.y0 && io.MousePos.y <= vsDr.y1;
       const bool paneHovered = ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows) &&
                                ImGui::IsMouseHoveringRect(pane.lastContentMin, pane.lastContentMax);
-      if (paneHovered && ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
+      if (paneHovered && !overVSlice2D && ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
         myRClickPressPaneId = pane.id;
         myRClickDragged = false;
         myRClickSimTime = effectivePaneSimTime(pane);
@@ -1169,15 +1189,19 @@ void wg_App::drawDockSpaceAndPanes()
               ? selLoaded
               : nullptr;
           const LoadedProduct* pickLoaded = selShowingLoaded ? selShowingLoaded : tableLoaded;
+          const int pickLayerIdx = selShowingLoaded
+            ? (selLayer ? selLayer->heightLayerIdx : 0)
+            : tableHeightLayerIdx;
+          const int hs = std::clamp(myDisplayPrefs.heightScale, 1, 20);
           if (pickLoaded && pickLoaded->data.isValid() &&
               pickProductCell(pane.camera, cnx, cny, aspect, *pickLoaded,
-                              pane.flatProjection, hr, hc, lat, lon)) {
+                              pane.flatProjection, hr, hc, lat, lon, pickLayerIdx, hs)) {
             myRClickHasLatLon = true;
             myRClickLat = lat;
             myRClickLon = lon;
           } else if (pickLoaded != tableLoaded && tableLoaded && tableLoaded->data.isValid() &&
                      pickProductCell(pane.camera, cnx, cny, aspect, *tableLoaded,
-                                     pane.flatProjection, hr, hc, lat, lon)) {
+                                     pane.flatProjection, hr, hc, lat, lon, tableHeightLayerIdx, hs)) {
             myRClickHasLatLon = true;
             myRClickLat = lat;
             myRClickLon = lon;
@@ -1317,7 +1341,8 @@ void wg_App::drawDockSpaceAndPanes()
       if (pane.show2DTable && pane.table2D.trackMode == TableTrackMode::Mouse &&
           rf.tableW > 0.0f && rf.tableLoaded && rf.tableLoaded->data.isValid()) {
         size_t hr = 0, hc = 0;
-        if (latLonToProductCell(targetPt.latDeg, targetPt.lonDeg, *rf.tableLoaded, hr, hc)) {
+        if (latLonToProductCell(targetPt.latDeg, targetPt.lonDeg, *rf.tableLoaded, hr, hc,
+                                rf.tableHeightLayerIdx)) {
           size_t tRows = 0, tCols = 0;
           productGridDimensions(rf.tableLoaded->data, tRows, tCols);
           if (tRows > 0 && tCols > 0) {
@@ -1467,8 +1492,28 @@ void wg_App::drawPaneContextMenu(DisplayPane& pane, size_t paneIdx, int& pending
     ImGui::EndMenu();
   }
 
-  // 3. Set Subtype
-  if (ImGui::BeginMenu("Set Subtype")) {
+  // 3. Set Subtype / Set Height Layer
+  const LoadedProduct* ctxLoaded = (selLayer && selLayer->hasRecord)
+    ? myData.getCachedProduct(selLayer->sourceName, selLayer->currentRecord)
+    : nullptr;
+  const bool ctxIsLLHG = ctxLoaded &&
+                         ctxLoaded->data.kind == RgProductData::Kind::LatLonHeightGrid &&
+                         ctxLoaded->data.heightGrid &&
+                         !ctxLoaded->data.heightGrid->layers.empty();
+  if (ctxIsLLHG) {
+    if (ImGui::BeginMenu("Set Height Layer")) {
+      const auto& hg = *ctxLoaded->data.heightGrid;
+      const int curIdx = static_cast<int>(hg.clampLayer(selLayer->heightLayerIdx));
+      for (size_t k = 0; k < hg.layers.size(); ++k) {
+        const std::string lbl = hg.formatLayerLabel(static_cast<int>(k), myReadoutPrefs.englishUnits) +
+                                " (L" + std::to_string(k + 1) + ")##ctx_hlayer_" + std::to_string(k);
+        if (ImGui::MenuItem(lbl.c_str(), nullptr, static_cast<int>(k) == curIdx)) {
+          setLayerHeightIndex(pane, pane.selectedProductIdx, static_cast<int>(k), true);
+        }
+      }
+      ImGui::EndMenu();
+    }
+  } else if (ImGui::BeginMenu("Set Subtype")) {
     bool anySub = false;
     if (selLayer) {
       auto subtypes = myData.getSubtypesForProduct(selLayer->sourceName, selLayer->productName);

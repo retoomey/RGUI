@@ -14,6 +14,9 @@ public:
 
   bool saveSnapshotRGBA(const std::string& path, int w, int h,
                         const std::vector<uint8_t>& topDownRGBA) override;
+  bool saveTextFile(const std::string& path,
+                    const std::string& content,
+                    const std::string& mimeType = "text/plain;charset=utf-8") override;
   std::string resolveNextSnapshotPath(const std::string& directory,
                                       const std::string& filenamePattern,
                                       const std::string& winToken,

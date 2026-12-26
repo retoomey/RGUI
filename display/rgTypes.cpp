@@ -301,6 +301,50 @@ double RgGridData::sampleLatLon(double latDeg, double lonDeg) const
   return static_cast<double>(valueAt(static_cast<size_t>(row), static_cast<size_t>(col)));
 }
 
+size_t RgHeightGridData::clampLayer(int idx) const
+{
+  if (layers.empty()) return 0;
+  if (idx <= 0) return 0;
+  const size_t s = static_cast<size_t>(idx);
+  return (s < layers.size()) ? s : (layers.size() - 1);
+}
+
+const RgGridData* RgHeightGridData::layerGrid(int idx) const
+{
+  if (layers.empty()) return nullptr;
+  return layers[clampLayer(idx)].get();
+}
+
+int RgHeightGridData::nearestLayerForHeightKm(double targetKm) const
+{
+  if (heightsKm.empty()) return 0;
+  size_t bestIdx = 0;
+  double bestDiff = std::fabs(static_cast<double>(heightsKm[0]) - targetKm);
+  for (size_t i = 1; i < heightsKm.size(); ++i) {
+    const double diff = std::fabs(static_cast<double>(heightsKm[i]) - targetKm);
+    if (diff < bestDiff) {
+      bestDiff = diff;
+      bestIdx = i;
+    }
+  }
+  return static_cast<int>(bestIdx);
+}
+
+std::string RgHeightGridData::formatLayerLabel(int idx, bool englishUnits) const
+{
+  if (heightsKm.empty()) return "None";
+  const size_t k = std::min(clampLayer(idx), heightsKm.size() - 1);
+  const double km = static_cast<double>(heightsKm[k]);
+  char buf[48];
+  if (englishUnits) {
+    const double kft = km * 3.280839895013123;
+    std::snprintf(buf, sizeof(buf), "%.1f Kft", kft);
+  } else {
+    std::snprintf(buf, sizeof(buf), "%.2f km", km);
+  }
+  return buf;
+}
+
 void computeLatLonGridLines(const RgGridData& llg, int spacingMode, int divisions, float stepDeg,
                             std::vector<double>& outLats, std::vector<double>& outLons)
 {

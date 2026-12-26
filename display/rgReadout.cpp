@@ -323,10 +323,14 @@ void wg_App::drawPaneFloatingReadout(const DisplayPane& pane, ImDrawList* dl,
     const LoadedProduct* loaded = myData.requestProduct(pl->sourceName, pl->currentRecord);
     if (!loaded) continue;
     ProductReadoutSample sample;
-    if (!myData.sampleReadout(*loaded, targetPt.latDeg, targetPt.lonDeg, targetPt.heightKm, sample)) {
+    if (!myData.sampleReadout(*loaded, targetPt.latDeg, targetPt.lonDeg, targetPt.heightKm,
+                              sample, pl->heightLayerIdx)) {
       continue;
     }
-    std::string prefixStr = onlyOneSource ? "PPI:" : (pl->sourceName + " PPI:");
+    const bool is3D = (loaded->data.kind == RgProductData::Kind::LatLonHeightGrid);
+    std::string prefixStr = is3D
+      ? (onlyOneSource ? "3D:" : (pl->sourceName + " 3D:"))
+      : (onlyOneSource ? "PPI:" : (pl->sourceName + " PPI:"));
 
     std::string header = buildReadoutHeader(prefixStr.c_str(), myReadoutPrefs, sample, targetPt);
     std::string suffix;

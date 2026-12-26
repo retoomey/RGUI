@@ -286,6 +286,16 @@ void wg_App::handleProductLoaded(RequestId reqId, const std::string& sourceName,
           pl.currentRecord.timeStr == entry.timeStr) {
         if (lp) {
           pl.expiryInterval = lp->expiryInterval;
+          if (lp->data.kind == RgProductData::Kind::LatLonHeightGrid && lp->data.heightGrid) {
+            if (pl.hasTargetHeightKm) {
+              pl.heightLayerIdx = lp->data.heightGrid->nearestLayerForHeightKm(pl.targetHeightKm);
+            } else {
+              const size_t k = lp->data.heightGrid->clampLayer(pl.heightLayerIdx);
+              pl.heightLayerIdx = static_cast<int>(k);
+              pl.targetHeightKm = lp->data.heightGrid->heightsKm[k];
+              pl.hasTargetHeightKm = true;
+            }
+          }
           if (pl.pendingCenterCamera) {
             centerCameraOnProduct(pane, pl);
             syncOtherCameras(pane);
@@ -567,6 +577,7 @@ void wg_App::loadFromPrefs()
     pane.slice.showWorldVSlice = pw.showWorldVSlice;
     pane.slice.showWorldCappi = pw.showWorldCappi;
     pane.slice.vsliceDepthIntersect = pw.vsliceDepthIntersect;
+    pane.slice.showLayerOverlay = pw.showVSliceLayerOverlay;
     pane.slice.worldVSliceOpacity = std::clamp(pw.worldVSliceOpacity, 0.1f, 1.0f);
     pane.slice.worldCappiOpacity = std::clamp(pw.worldCappiOpacity, 0.1f, 1.0f);
     pane.slice.pinProduct = pw.slicePinProduct &&
@@ -685,6 +696,8 @@ void wg_App::loadFromPrefs()
       pl.only = pp.only;
       if (pp.legend) pane.showLegend = true;
       pl.opacity = std::clamp(pp.opacity, 0.1f, 1.0f);
+      pl.heightLayerIdx = std::max(0, pp.heightLayerIdx);
+      pl.heightLayerStride = std::clamp(pp.heightLayerStride, 1, 20);
       pl.wantsGeoX = myData.productWantsGeoX(pl.productName);
       RecordEntry rec;
       if (myData.findInitialRecord(pl.sourceName, pl.productName, pl.subtype, rec)) {
@@ -811,6 +824,7 @@ PrefState wg_App::buildPrefState() const
     pw.showWorldVSlice = pane.slice.showWorldVSlice;
     pw.showWorldCappi = pane.slice.showWorldCappi;
     pw.vsliceDepthIntersect = pane.slice.vsliceDepthIntersect;
+    pw.showVSliceLayerOverlay = pane.slice.showLayerOverlay;
     pw.worldVSliceOpacity = std::clamp(pane.slice.worldVSliceOpacity, 0.1f, 1.0f);
     pw.worldCappiOpacity = std::clamp(pane.slice.worldCappiOpacity, 0.1f, 1.0f);
     pw.slicePinProduct = pane.slice.pinProduct;
@@ -872,6 +886,8 @@ PrefState wg_App::buildPrefState() const
       pp.only = p.only;
       pp.legend = false;
       pp.opacity = p.opacity;
+      pp.heightLayerIdx = p.heightLayerIdx;
+      pp.heightLayerStride = p.heightLayerStride;
       pw.products.push_back(std::move(pp));
     }
     pw.selectedProductIdx = savedIdx;
@@ -1320,6 +1336,7 @@ void wg_App::addNewPane(bool copyFromPrimary)
     pane.slice.showWorldVSlice = src->slice.showWorldVSlice;
     pane.slice.showWorldCappi = src->slice.showWorldCappi;
     pane.slice.vsliceDepthIntersect = src->slice.vsliceDepthIntersect;
+    pane.slice.showLayerOverlay = src->slice.showLayerOverlay;
     pane.slice.worldVSliceOpacity = src->slice.worldVSliceOpacity;
     pane.slice.worldCappiOpacity = src->slice.worldCappiOpacity;
   } else {
@@ -1613,7 +1630,11 @@ std::string wg_App::formatStatusPattern(const std::string& pattern, const Displa
     srcStr = layer->sourceName;
     tStr = wg_DataManager::formatTimeFile(layer->currentTime);
     pStr = layer->productName;
-    eStr = layer->subtype;
+    if (loaded && loaded->data.kind == RgProductData::Kind::LatLonHeightGrid && loaded->data.heightGrid) {
+      eStr = loaded->data.heightGrid->formatLayerLabel(layer->heightLayerIdx, myReadoutPrefs.englishUnits);
+    } else {
+      eStr = layer->subtype;
+    }
     if (loaded) vcpStr = loaded->vcp;
     utStr = "[" + wg_DataManager::formatTimeFull(layer->currentTime) + "]";
     if (layer->currentTime.getSecondsSinceEpoch() > 0) {
@@ -1662,6 +1683,11 @@ std::string wg_App::calcDefaultSnapshotPath(const DisplayPane& pane) const
     if (!pl.subtype.empty()) subStr = pl.subtype;
     if (pl.hasRecord) {
       timeStr = wg_DataManager::formatTimeFile(pl.currentTime);
+      if (const LoadedProduct* lp = myData.getCachedProduct(pl.sourceName, pl.currentRecord)) {
+        if (lp->data.kind == RgProductData::Kind::LatLonHeightGrid && lp->data.heightGrid) {
+          subStr = lp->data.heightGrid->formatLayerLabel(pl.heightLayerIdx, myReadoutPrefs.englishUnits);
+        }
+      }
     }
   }
   if (timeStr.empty()) {
@@ -1674,6 +1700,153 @@ std::string wg_App::calcDefaultSnapshotPath(const DisplayPane& pane) const
   return myPlatform.resolveNextSnapshotPath(
     mySnapshotPrefs.directory, mySnapshotPrefs.filenamePattern,
     winStr, timeStr, prodStr, subStr);
+}
+
+std::string wg_App::calcDefaultVSliceExportPath(const DisplayPane& pane, const char* ext) const
+{
+  std::string prodStr;
+  if (!pane.slice.boundSourceName.empty() && !pane.slice.boundProductName.empty()) {
+    prodStr = pane.slice.boundSourceName + "_" + pane.slice.boundProductName;
+  } else if (pane.selectedProductIdx >= 0 &&
+             pane.selectedProductIdx < static_cast<int>(pane.products.size())) {
+    const auto& pl = pane.products[pane.selectedProductIdx];
+    prodStr = pl.sourceName + "_" + pl.productName;
+  } else {
+    prodStr = "vslice";
+  }
+
+  std::string timeStr;
+  if (pane.slice.boundRecord.time.getSecondsSinceEpoch() > 0) {
+    timeStr = wg_DataManager::formatTimeFile(pane.slice.boundRecord.time);
+  } else {
+    timeStr = wg_DataManager::formatTimeFile(effectivePaneSimTime(pane));
+  }
+
+  prodStr = sanitizeToken(prodStr);
+  const std::string winStr = sanitizeToken(pane.title.empty() ? "win" : pane.title);
+  const std::string extStr = (ext && *ext) ? ext : "png";
+  return myPlatform.resolveNextSnapshotPath(
+    mySnapshotPrefs.directory, "vslice-%p-%t-%c." + extStr,
+    winStr, timeStr, prodStr, "vslice");
+}
+
+VSliceHighlight wg_App::computePaneVSliceHighlight(const DisplayPane& pane,
+                                                   std::string* outLabel) const
+{
+  VSliceHighlight highlight;
+  if (outLabel) outLabel->clear();
+  const ProductLayer* target = resolvePaneSliceTarget(pane);
+  if (!target || !target->hasRecord) return highlight;
+  const LoadedProduct* lp = myData.getCachedProduct(target->sourceName, target->currentRecord);
+  if (!lp) return highlight;
+
+  if (lp->data.kind == RgProductData::Kind::LatLonHeightGrid && lp->data.heightGrid) {
+    const size_t k = lp->data.heightGrid->clampLayer(target->heightLayerIdx);
+    highlight.kind = VSliceHighlight::Kind::ConstantHeight;
+    highlight.heightKm = static_cast<double>(lp->data.heightGrid->heightsKm[k]);
+    if (outLabel) {
+      *outLabel = lp->data.heightGrid->formatLayerLabel(k, myVSlicePyOpts.englishUnits);
+    }
+  } else if (lp->data.kind == RgProductData::Kind::Radial && lp->data.radial) {
+    const RgRadialData& rs = *lp->data.radial;
+    highlight.kind = VSliceHighlight::Kind::RadialTilt;
+    highlight.radarLoc = rs.radarLocation;
+    highlight.elevationDeg = rs.elevationDeg;
+    highlight.minRangeKm = rs.distToFirstGateM * 0.001;
+    highlight.maxRangeKm = highlight.minRangeKm + static_cast<double>(rs.numGates) * rs.gateWidthKm;
+    if (outLabel) {
+      const double el = rs.elevationDeg;
+      char lbl[32];
+      if (std::abs(el * 10.0 - std::round(el * 10.0)) < 0.05) {
+        std::snprintf(lbl, sizeof(lbl), "%.1f deg", el);
+      } else {
+        std::snprintf(lbl, sizeof(lbl), "%.2f deg", el);
+      }
+      *outLabel = lbl;
+    }
+  }
+  return highlight;
+}
+
+void wg_App::openVSlicePngExportModal(const DisplayPane& pane)
+{
+  myVSlicePngPaneId = pane.id;
+  const std::string defPath = calcDefaultVSliceExportPath(pane, "png");
+  std::snprintf(myVSlicePngPathBuf, sizeof(myVSlicePngPathBuf), "%s", defPath.c_str());
+  myVSlicePngError.clear();
+  myShowVSlicePngModal = true;
+}
+
+void wg_App::openVSlicePythonExportModal(const DisplayPane& pane)
+{
+  myVSlicePyPaneId = pane.id;
+  const std::string defPath = calcDefaultVSliceExportPath(pane, "py");
+  std::snprintf(myVSlicePyPathBuf, sizeof(myVSlicePyPathBuf), "%s", defPath.c_str());
+  myVSlicePyOpts.includeLayerLine = pane.slice.showLayerOverlay;
+  myVSlicePyError.clear();
+  myShowVSlicePyModal = true;
+}
+
+bool wg_App::executeVSlicePythonExport(const DisplayPane& pane, const std::string& path,
+                                       std::string& outError)
+{
+  outError.clear();
+  if (path.empty()) {
+    outError = "Filename cannot be empty.";
+    return false;
+  }
+  if (!pane.slice.volume || !pane.slice.volume->volume) {
+    outError = "No volumetric data is loaded for export.";
+    return false;
+  }
+
+  const SliceProbe& probe = sliceProbeForPane(pane);
+  const LoadedVolume& vol = *pane.slice.volume;
+
+  VSlicePythonExportMeta meta;
+  meta.sourceName = !pane.slice.boundSourceName.empty() ? pane.slice.boundSourceName : vol.sourceName;
+  meta.productName = !pane.slice.boundProductName.empty() ? pane.slice.boundProductName : vol.productName;
+  const std::string dispProd = pane.slice.activeDisplayProductName(probe, myVSlicePyOpts.englishUnits);
+  meta.displayProductName = dispProd.empty() ? meta.productName : myData.getShortName(dispProd);
+
+  if (pane.slice.boundRecord.time.getSecondsSinceEpoch() > 0) {
+    meta.timestampUtc = pane.slice.boundRecord.time.formatUTC("%Y-%m-%d %H:%M:%S UTC");
+  } else {
+    meta.timestampUtc = effectivePaneSimTime(pane).formatUTC("%Y-%m-%d %H:%M:%S UTC");
+  }
+
+  meta.units = (vol.colorMap && !vol.colorMap->unit.empty()) ? vol.colorMap->unit : vol.units;
+  meta.colormapName = vol.colorMapName;
+  meta.highlight = computePaneVSliceHighlight(pane, &meta.highlightLabel);
+
+  // Derive clean stem from output basename (without .py)
+  std::string base = path;
+  const size_t slash = base.find_last_of("/\\");
+  if (slash != std::string::npos) base = base.substr(slash + 1);
+  if (base.size() > 3 && base.compare(base.size() - 3, 3, ".py") == 0) {
+    base.resize(base.size() - 3);
+  }
+  meta.suggestedFigureStem = base.empty() ? "vslice_figure" : base;
+
+  myVSlicePyOpts.customTitle = myVSlicePyTitleBuf;
+
+  std::string script;
+  if (!generateVSlicePythonScript(vol, probe, meta, myVSlicePyOpts, script, outError)) {
+    return false;
+  }
+
+  if (!myPlatform.saveTextFile(path, script, "text/x-python;charset=utf-8")) {
+    outError = "Failed to write file: " + path;
+    myStatusMessage = outError;
+    myStatusIsError = true;
+    myStatusMessageTimer = 3.5f;
+    return false;
+  }
+
+  myStatusMessage = "Exported VSlice Python script to " + path;
+  myStatusIsError = false;
+  myStatusMessageTimer = 3.5f;
+  return true;
 }
 
 void wg_App::processPendingSnapshot(int fbW, int fbH, float dpiScale)
@@ -1694,13 +1867,60 @@ void wg_App::processPendingSnapshot(int fbW, int fbH, float dpiScale)
   }
   if (!targetPane || fbW <= 0 || fbH <= 0) return;
 
+  float rx0 = targetPane->lastContentMin.x;
+  float ry0 = targetPane->lastContentMin.y;
+  float rx1 = targetPane->lastContentMax.x;
+  float ry1 = targetPane->lastContentMax.y;
+  switch (myPendingSnapshot.region) {
+    case SnapshotRegion::VSlicePanelFull: {
+      const SliceRect2f& vr = targetPane->slice.lastVSliceViewRect;
+      if (!vr.valid()) {
+        myStatusMessage = "Failed to capture VSlice: 2D panel is not visible.";
+        myStatusIsError = true;
+        myStatusMessageTimer = 3.5f;
+        return;
+      }
+      rx0 = vr.x0; ry0 = vr.y0; rx1 = vr.x1; ry1 = vr.y1;
+      break;
+    }
+    case SnapshotRegion::VSlicePanelNoSlider: {
+      const SliceRect2f& vr = targetPane->slice.lastVSliceViewRect;
+      const SliceRect2f& dr = targetPane->slice.lastVSliceDataRect;
+      if (!vr.valid()) {
+        myStatusMessage = "Failed to capture VSlice: 2D panel is not visible.";
+        myStatusIsError = true;
+        myStatusMessageTimer = 3.5f;
+        return;
+      }
+      rx0 = vr.x0;
+      ry0 = vr.y0;
+      rx1 = dr.valid() ? std::min(vr.x1, dr.x1 + 4.0f) : vr.x1;
+      ry1 = vr.y1;
+      break;
+    }
+    case SnapshotRegion::VSliceDataOnly: {
+      const SliceRect2f& dr = targetPane->slice.lastVSliceDataRect;
+      if (!dr.valid()) {
+        myStatusMessage = "Failed to capture VSlice: data area is not visible.";
+        myStatusIsError = true;
+        myStatusMessageTimer = 3.5f;
+        return;
+      }
+      rx0 = dr.x0; ry0 = dr.y0; rx1 = dr.x1; ry1 = dr.y1;
+      break;
+    }
+    case SnapshotRegion::FullPane:
+    default:
+      break;
+  }
+
   const float scale = (dpiScale > 0.0f) ? dpiScale : 1.0f;
-  const int x0 = static_cast<int>(std::floor(targetPane->lastContentMin.x * scale));
-  const int x1 = static_cast<int>(std::ceil(targetPane->lastContentMax.x * scale));
-  const int yTop = static_cast<int>(std::floor(targetPane->lastContentMin.y * scale));
-  const int yBot = static_cast<int>(std::ceil(targetPane->lastContentMax.y * scale));
-  const int targetW = mySnapshotPrefs.customSize ? mySnapshotPrefs.width : 0;
-  const int targetH = mySnapshotPrefs.customSize ? mySnapshotPrefs.height : 0;
+  const int x0 = static_cast<int>(std::floor(rx0 * scale));
+  const int x1 = static_cast<int>(std::ceil(rx1 * scale));
+  const int yTop = static_cast<int>(std::floor(ry0 * scale));
+  const int yBot = static_cast<int>(std::ceil(ry1 * scale));
+  const int targetW = myPendingSnapshot.useCustomSize ? myPendingSnapshot.customW : 0;
+  const int targetH = myPendingSnapshot.useCustomSize ? myPendingSnapshot.customH : 0;
   int snapW = 0;
   int snapH = 0;
   std::vector<uint8_t> snapRGBA;
@@ -1962,6 +2182,7 @@ void wg_App::renderOffscreenPanes()
       (myDisplayPrefs.compassMode == 1 || pane.compassMoving || pane.compassHoldSec > 0.0f);
     rp.compassScale = std::clamp(myDisplayPrefs.compassScale, 0.5f, 2.5f);
     rp.depthIntersect3D = !pane.flatProjection && pane.slice.vsliceDepthIntersect;
+    rp.heightScale = std::clamp(myDisplayPrefs.heightScale, 1, 20);
     rp.earthBrightness = std::clamp(myDisplayPrefs.earthBrightness, 0.15f, 1.0f);
     rp.bgColor[0] = myDisplayPrefs.bgColorR / 255.0f;
     rp.bgColor[1] = myDisplayPrefs.bgColorG / 255.0f;
@@ -2010,7 +2231,7 @@ void wg_App::renderOffscreenPanes()
         drawLeg = true;
         drewLlgGrid = true;
       }
-      rp.products.push_back({ lp, true, drawLeg, pl.opacity });
+      rp.products.push_back({ lp, true, drawLeg, pl.opacity, pl.heightLayerIdx });
     }
 
     const SliceProbe& probe = sliceProbeForPane(pane);
@@ -2032,6 +2253,10 @@ void wg_App::renderOffscreenPanes()
         sl.gpu = &pane.slice.vsliceGpu;
         sl.opacity = pane.slice.worldVSliceOpacity;
         sl.drawGroundBorder = false;
+        sl.highlightColor[0] = 0.25f;
+        sl.highlightColor[1] = 0.95f;
+        sl.highlightColor[2] = 1.0f;
+        sl.highlightColor[3] = 0.95f;
         pane.slice.getBorderColor(false, sl.borderColor);
         rp.vsliceSlices.push_back(sl);
       }
@@ -2067,11 +2292,13 @@ void wg_App::renderOffscreenPanes()
     }
 
     if (pane.show2DTable && pane.showTableTracker && pane.table2D.hasVisibleRange) {
-      if (const LoadedProduct* tableProd = findPaneTableProduct(pane)) {
+      const ProductLayer* tableLayer = nullptr;
+      if (const LoadedProduct* tableProd = findPaneTableProduct(pane, &tableLayer)) {
+        const int tableLayerIdx = tableLayer ? tableLayer->heightLayerIdx : 0;
         buildTableBoundingBox3D(*tableProd, pane.flatProjection,
                                 pane.table2D.firstRow, pane.table2D.lastRowPlus1,
                                 pane.table2D.firstCol, pane.table2D.lastColPlus1,
-                                rp.tableOutline);
+                                rp.tableOutline, tableLayerIdx, rp.heightScale);
         rp.stipplePhasePx = myStipplePhasePx;
         rp.tableOutlineOpacity = std::clamp(pane.tableTrackerOpacity, 0.1f, 1.0f);
       }
@@ -2123,9 +2350,10 @@ void wg_App::renderOffscreenPanes()
             const bool drawLeg =
               (pane.showLegend && lp->data.kind == RgProductData::Kind::Radial &&
                lp->data.radial && lp->data.radial->numRadials > 0 && lp->data.radial->numGates > 0) ||
-              (pane.showLatLonGrid && lp->data.kind == RgProductData::Kind::LatLonGrid &&
-               lp->data.grid && lp->data.grid->numLats > 0 && lp->data.grid->numLons > 0);
-            ppiRp.products.push_back({ lp, true, drawLeg, target->opacity });
+              (pane.showLatLonGrid && lp->data.isGridLike() &&
+               lp->data.activeGrid(target->heightLayerIdx)->numLats > 0 &&
+               lp->data.activeGrid(target->heightLayerIdx)->numLons > 0);
+            ppiRp.products.push_back({ lp, true, drawLeg, target->opacity, target->heightLayerIdx });
           }
         }
       } else {
@@ -2206,10 +2434,12 @@ void wg_App::seedTablePinLocation(DisplayPane& pane)
   double lat = pane.camera.latDeg();
   double lon = pane.camera.lonDeg();
   if (pane.table2D.hasTrackedCell) {
-    if (const LoadedProduct* lp = findPaneTableProduct(pane)) {
+    const ProductLayer* tableLayer = nullptr;
+    if (const LoadedProduct* lp = findPaneTableProduct(pane, &tableLayer)) {
+      const int tableLayerIdx = tableLayer ? tableLayer->heightLayerIdx : 0;
       double cellLat = 0.0, cellLon = 0.0;
       if (productCellToLatLon(*lp, pane.table2D.trackedRow, pane.table2D.trackedCol,
-                              pane.flatProjection, cellLat, cellLon)) {
+                              pane.flatProjection, cellLat, cellLon, nullptr, tableLayerIdx)) {
         lat = cellLat;
         lon = cellLon;
       }

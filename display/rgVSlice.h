@@ -6,6 +6,7 @@
 #include "rgRenderer.h"
 #include "rgTypes.h"
 
+#include <cmath>
 #include <cstdint>
 #include <list>
 #include <memory>
@@ -50,6 +51,37 @@ enum class SliceSupportStatus
 
 bool isVelocityProductName(const std::string& productName);
 
+struct VSliceHighlight
+{
+  enum class Kind : int { None = 0, ConstantHeight, RadialTilt };
+  Kind kind = Kind::None;
+  double heightKm = -1.0;      // ConstantHeight
+  RgLLH radarLoc;              // RadialTilt
+  double elevationDeg = 0.0;   // RadialTilt
+  double minRangeKm = 0.0;     // RadialTilt
+  double maxRangeKm = 0.0;     // RadialTilt
+
+  bool approxEqual(const VSliceHighlight& o) const
+  {
+    if (kind != o.kind) return false;
+    if (kind == Kind::None) return true;
+    if (kind == Kind::ConstantHeight) {
+      return std::abs(heightKm - o.heightKm) <= 1e-4;
+    }
+    return std::abs(elevationDeg - o.elevationDeg) <= 1e-4 &&
+           std::abs(minRangeKm - o.minRangeKm) <= 1e-4 &&
+           std::abs(maxRangeKm - o.maxRangeKm) <= 1e-4 &&
+           std::abs(radarLoc.latDeg - o.radarLoc.latDeg) <= 1e-6 &&
+           std::abs(radarLoc.lonDeg - o.radarLoc.lonDeg) <= 1e-6 &&
+           std::abs(radarLoc.heightKm - o.radarLoc.heightKm) <= 1e-4;
+  }
+};
+
+bool evaluateRadialTiltHeightKm(const RgLLH& radarLoc, double elevationDeg,
+                                double minRangeKm, double maxRangeKm,
+                                double latDeg, double lonDeg,
+                                double& outHeightKm);
+
 struct SliceBuffer
 {
   int texW = 0;
@@ -61,6 +93,8 @@ struct SliceBuffer
   uint64_t meshGen = 0;
   bool meshDirty = true;
   bool flatMeshMode = false;
+  int meshHeightScale = 1;
+  VSliceHighlight meshHighlight;
 
   bool sampling = false;
   bool refining = false;
@@ -117,6 +151,8 @@ public:
                                                     const std::string& reqSig,
                                                     bool& outLoading,
                                                     bool& outFailed);
+  std::shared_ptr<const LoadedVolume> getOrCreateFromHeightGrid(const LoadedProduct& prod,
+                                                                const std::string& reqSig);
 
   void onVolumeLoaded(RequestId reqId, bool ok, bool unchanged, RgVolumeLoadResult&& res);
   void clearForSource(IDataBackend& backend, const std::string& sourceName);
@@ -195,10 +231,16 @@ struct SliceProbe
                                double& outPx, double& outPy) const;
   bool intersectRayWithVSlicePlane(const Vec3d& rayOrigin, const Vec3d& rayDir,
                                    double& outLat, double& outLon, double& outHeightKm,
-                                   Vec3d& outEcef) const;
+                                   Vec3d& outEcef, int heightScale = 1) const;
 
   void setStormMotion(float dirDeg, float speedMs, bool enableSrm, bool englishUnits);
   void syncStormMotionBuffers(bool englishUnits);
+};
+
+struct SliceRect2f
+{
+  float x0 = 0.0f, y0 = 0.0f, x1 = 0.0f, y1 = 0.0f;
+  bool valid() const { return (x1 - x0) > 1.0f && (y1 - y0) > 1.0f; }
 };
 
 struct PaneSliceState
@@ -214,6 +256,7 @@ struct PaneSliceState
   bool showWorldVSlice = false;
   bool showWorldCappi = false;
   bool vsliceDepthIntersect = true;
+  bool showLayerOverlay = true;
   float worldVSliceOpacity = 1.0f;
   float worldCappiOpacity = 1.0f;
 
@@ -256,6 +299,8 @@ struct PaneSliceState
   PaneFBO ppiFbo;
   SliceGPU vsliceGpu;
   SliceGPU cappiGpu;
+  SliceRect2f lastVSliceViewRect;
+  SliceRect2f lastVSliceDataRect;
 
   bool hasAnySliceSubView() const
   {
@@ -290,7 +335,9 @@ struct PaneSliceState
   void generateSampleNow(const SliceProbe& probe, bool isCAPPI);
   void startRefinement(const SliceProbe& probe, bool isCAPPI, int maxViewW, int maxViewH);
   void stepRefinement(const SliceProbe& probe, double dtSec, double budgetMs = 12.0);
-  void rebuildMeshIfNeeded(const SliceProbe& probe, bool isCAPPI, bool flatMode);
+  void rebuildMeshIfNeeded(const SliceProbe& probe, bool isCAPPI, bool flatMode,
+                           int heightScale = 1,
+                           const VSliceHighlight& highlight = VSliceHighlight{});
 
   double cappiWidthKm() const;
   double cappiLatDistKm() const;

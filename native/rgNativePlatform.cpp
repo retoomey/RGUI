@@ -121,6 +121,17 @@ bool RgNativePlatform::saveSnapshotRGBA(const std::string& path, int w, int h,
   return writeRGBAasPNG(path, w, h, topDownRGBA);
 }
 
+bool RgNativePlatform::saveTextFile(const std::string& path,
+                                    const std::string& content,
+                                    const std::string& /*mimeType*/)
+{
+  if (path.empty()) return false;
+  std::ofstream ofs(path, std::ios::out | std::ios::binary);
+  if (!ofs.good()) return false;
+  ofs.write(content.data(), static_cast<std::streamsize>(content.size()));
+  return ofs.good();
+}
+
 std::string RgNativePlatform::resolveNextSnapshotPath(const std::string& directory,
                                                     const std::string& filenamePattern,
                                                     const std::string& winToken,

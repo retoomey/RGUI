@@ -164,6 +164,9 @@ public:
 
   virtual bool saveSnapshotRGBA(const std::string& path, int w, int h,
                                 const std::vector<uint8_t>& topDownRGBA) = 0;
+  virtual bool saveTextFile(const std::string& path,
+                            const std::string& content,
+                            const std::string& mimeType = "text/plain;charset=utf-8") = 0;
   virtual std::string resolveNextSnapshotPath(const std::string& directory,
                                               const std::string& filenamePattern,
                                               const std::string& winToken,

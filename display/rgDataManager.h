@@ -186,12 +186,14 @@ public:
 
   // Sample data value at lat/lon
   bool sampleValue(const RgProductData& dt, double latDeg, double lonDeg,
-                   float& outVal, std::string& outFormatted) const;
+                   float& outVal, std::string& outFormatted,
+                   int heightLayerIdx = 0) const;
 
   // Sample unit-converted, color-coded readout with az/range and MSL/ARL heights
   bool sampleReadout(const LoadedProduct& prod,
                      double latDeg, double lonDeg, double heightKm,
-                     ProductReadoutSample& out) const;
+                     ProductReadoutSample& out,
+                     int heightLayerIdx = 0) const;
   static double standardRefractionHeightKm(const RgLLH& radarLoc,
                                            double targetLatDeg,
                                            double targetLonDeg,

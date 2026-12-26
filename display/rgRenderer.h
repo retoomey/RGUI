@@ -36,6 +36,7 @@ struct RenderProductLayer
   bool visible = true;
   bool legend = false;
   float opacity = 1.0f;
+  int heightLayerIdx = 0;
 };
 
 struct RenderMapLayer
@@ -70,6 +71,7 @@ struct SliceMeshData
   std::vector<uint32_t> indices;
   std::vector<float> borderLineVerts;      // 3 floats per vertex (pairs of lines)
   std::vector<float> groundBorderLineVerts; // 3 floats per vertex (pairs of lines)
+  std::vector<float> highlightLineVerts;   // 3 floats per vertex (pairs of lines)
 };
 
 struct SliceGPU
@@ -83,6 +85,8 @@ struct SliceGPU
   int borderVertCount = 0;
   sg_buffer groundBorderVbuf = {0};
   int groundBorderVertCount = 0;
+  sg_buffer highlightVbuf = {0};
+  int highlightVertCount = 0;
   int texW = 0;
   int texH = 0;
   uint64_t uploadedTexGen = 0;
@@ -95,6 +99,7 @@ struct RenderSliceLayer
   const SliceGPU* gpu = nullptr;
   float opacity = 1.0f;
   float borderColor[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+  float highlightColor[4] = { 0.25f, 0.92f, 1.0f, 0.95f };
   bool drawGroundBorder = false;
 };
 
@@ -109,6 +114,7 @@ struct RenderPaneParams
   bool showCompass = false;
   float compassScale = 1.0f;
   bool depthIntersect3D = true;
+  int heightScale = 1;
   float earthBrightness = 1.0f;
   float bgColor[3] = { 0.0f, 0.0f, 0.0f };
   std::vector<RenderProductLayer> products;
@@ -245,6 +251,8 @@ private:
     int llgGridMode = -1;
     int llgGridDivisions = 10;
     float llgGridStepDeg = 1.0f;
+    sg_buffer heightFrameVbuf = {0};
+    int heightFrameVertCount = 0;
     bool valid = false;
   };
 
@@ -264,13 +272,14 @@ private:
   const EarthGPU* getOrCreateEarth(const std::string& ppmPath);
   const EarthGPU* getOrCreateFallbackEarth();
   bool buildEarthGPU(const RgEarthImage& earthImg, EarthGPU& out);
-  const ProductGPU* getOrCreateProduct(const LoadedProduct& prod, bool flatMode,
+  const ProductGPU* getOrCreateProduct(const LoadedProduct& prod, int heightLayerIdx, bool flatMode,
                                        bool needLegend, const RenderPaneParams& params);
   const ShapefileGPU* getOrCreateShapefile(const std::string& shpPath);
   void buildRadialLegendBuffer(ProductGPU& gpu, const RgRadialData& rs,
-                               bool flatMode, float legendGapKm);
+                               bool flatMode, float legendGapKm, double heightScale);
   void buildLatLonGridLegendBuffer(ProductGPU& gpu, const RgGridData& llg,
-                                   bool flatMode, int mode, int divisions, float stepDeg);
+                                   bool flatMode, int mode, int divisions, float stepDeg,
+                                   double heightScale);
 
   void destroyEarth(EarthGPU& e);
   void destroyProduct(ProductGPU& p);

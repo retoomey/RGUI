@@ -38,6 +38,8 @@ struct PrefProductObject
   bool only = false;
   bool legend = false;
   float opacity = 1.0f;
+  int heightLayerIdx = 0;
+  int heightLayerStride = 1;
 };
 
 struct PrefWindow
@@ -76,6 +78,7 @@ struct PrefWindow
   bool showWorldVSlice = false;
   bool showWorldCappi = false;
   bool vsliceDepthIntersect = true;
+  bool showVSliceLayerOverlay = true;
   float worldVSliceOpacity = 1.0f;
   float worldCappiOpacity = 1.0f;
   bool slicePinProduct = false;

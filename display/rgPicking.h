@@ -40,7 +40,7 @@ void productGridDimensions(const RgProductData& dt, size_t& numRows, size_t& num
 bool buildRadialFrame(const RgRadialData& rs, RadialFrame& out);
 
 Vec3d radialConePoint(const RadialFrame& rf, double azDeg, double rangeKm,
-                      bool flatProjection, double minLiftKm);
+                      bool flatProjection, double minLiftKm, int heightScale = 1);
 
 bool intersectRadialConeRay(const RadialFrame& rf, const Vec3d& rayOrigin, const Vec3d& rayDir,
                             Vec3d& outHitPt, double& outRangeKm, double& outAzDeg);
@@ -60,32 +60,46 @@ void computeSphericalDistAz(double lat1Deg, double lon1Deg,
 bool pickProductCell(const wg_Camera& cam, double nx, double ny, double aspect,
                      const LoadedProduct& prod, bool flatProjection,
                      size_t& outRow, size_t& outCol,
-                     double& outLatDeg, double& outLonDeg);
+                     double& outLatDeg, double& outLonDeg,
+                     int heightLayerIdx = 0,
+                     int heightScale = 1);
 
 bool computePaneCursor3D(const wg_Camera& cam, double nx, double ny, double aspect,
                          const LoadedProduct* topProd, bool flatProjection,
-                         ReadoutPoint3D& outPt);
+                         ReadoutPoint3D& outPt,
+                         int heightLayerIdx = 0,
+                         int heightScale = 1);
 
 bool latLonToProductCell(double latDeg, double lonDeg, const LoadedProduct& prod,
-                         size_t& outRow, size_t& outCol);
+                         size_t& outRow, size_t& outCol,
+                         int heightLayerIdx = 0);
 
 bool latLonToProductFracCell(double latDeg, double lonDeg, const LoadedProduct& prod,
-                             double& outRowF, double& outColF);
+                             double& outRowF, double& outColF,
+                             int heightLayerIdx = 0);
 
 bool productCellToLatLon(const LoadedProduct& prod, size_t row, size_t col,
                          bool flatProjection, double& outLatDeg, double& outLonDeg,
-                         Vec3d* outEcef = nullptr);
+                         Vec3d* outEcef = nullptr,
+                         int heightLayerIdx = 0,
+                         int heightScale = 1);
 
 bool productFracCellToLatLon(const LoadedProduct& prod, double rowF, double colF,
                              bool flatProjection, double& outLatDeg, double& outLonDeg,
-                             Vec3d* outEcef = nullptr);
+                             Vec3d* outEcef = nullptr,
+                             int heightLayerIdx = 0,
+                             int heightScale = 1);
 
 Vec3d productSurfaceECEFAtLatLon(const LoadedProduct* prod, double latDeg, double lonDeg,
-                                 bool flatProjection);
+                                 bool flatProjection,
+                                 int heightLayerIdx = 0,
+                                 int heightScale = 1);
 
 void buildTableBoundingBox3D(const LoadedProduct& prod, bool flatProjection,
                              size_t firstRow, size_t lastRowPlus1,
                              size_t firstCol, size_t lastColPlus1,
-                             std::vector<Vec3d>& outLoop);
+                             std::vector<Vec3d>& outLoop,
+                             int heightLayerIdx = 0,
+                             int heightScale = 1);
 
 } // namespace w2sdl

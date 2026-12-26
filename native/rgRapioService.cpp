@@ -9,6 +9,8 @@
 #include <rDataType.h>
 #include <rEventLoop.h>
 #include <rLatLonGrid.h>
+#include <rLatLonHeightGrid.h>
+#include <rLLHGridN2D.h>
 #include <rPTreeData.h>
 #include <rRadialSet.h>
 #include <rTime.h>
@@ -656,6 +658,88 @@ std::shared_ptr<RgGridData> RgRapioService::convertLatLonGrid(const rapio::LatLo
   return out;
 }
 
+std::shared_ptr<RgHeightGridData> RgRapioService::convertLatLonHeightGrid(const rapio::LatLonHeightGrid& llhg)
+{
+  const size_t numLayers = llhg.getNumLayers();
+  const size_t rows = llhg.getNumLats();
+  const size_t cols = llhg.getNumLons();
+  if (numLayers == 0 || rows == 0 || cols == 0) return nullptr;
+
+  const rapio::LLH orig = llhg.getLocation();
+  const double origLat = orig.getLatitudeDeg();
+  const double origLon = orig.getLongitudeDeg();
+  const double dLat = static_cast<double>(llhg.getLatSpacing());
+  const double dLon = static_cast<double>(llhg.getLonSpacing());
+  const auto heightArr = llhg.getFloat1DPtr("Height");
+  const auto data3D = llhg.getFloat3DPtr();
+  const auto* n2d = dynamic_cast<const rapio::LLHGridN2D*>(&llhg);
+
+  if (!data3D && !n2d) return nullptr;
+
+  struct LayerPair
+  {
+    float heightKm = 0.0f;
+    std::shared_ptr<RgGridData> grid;
+  };
+  std::vector<LayerPair> pairs;
+  pairs.reserve(numLayers);
+
+  for (size_t z = 0; z < numLayers; ++z) {
+    float hMeters = 0.0f;
+    if (heightArr && z < heightArr->size()) {
+      hMeters = (*heightArr)[z];
+    } else {
+      hMeters = static_cast<float>(llhg.getLayerValue(z));
+    }
+    const float hKm = hMeters / 1000.0f;
+
+    std::shared_ptr<RgGridData> layer;
+    if (data3D) {
+      layer = std::make_shared<RgGridData>();
+      layer->origin = RgLLH(origLat, origLon, static_cast<double>(hKm));
+      layer->latSpacingDeg = dLat;
+      layer->lonSpacingDeg = dLon;
+      layer->numLats = rows;
+      layer->numLons = cols;
+      layer->values.resize(rows * cols);
+      for (size_t r = 0; r < rows; ++r) {
+        std::copy_n(&(*data3D)[z][r][0], cols, &layer->values[r * cols]);
+      }
+    } else if (n2d) {
+      auto g2d = const_cast<rapio::LLHGridN2D*>(n2d)->get(z);
+      if (!g2d) continue;
+      layer = convertLatLonGrid(*g2d);
+      if (!layer) continue;
+      layer->origin = RgLLH(origLat, origLon, static_cast<double>(hKm));
+    }
+
+    if (layer) {
+      pairs.push_back({ hKm, std::move(layer) });
+    }
+  }
+
+  if (pairs.empty()) return nullptr;
+
+  std::sort(pairs.begin(), pairs.end(), [](const LayerPair& a, const LayerPair& b) {
+    return a.heightKm < b.heightKm;
+  });
+
+  auto out = std::make_shared<RgHeightGridData>();
+  out->origin = RgLLH(origLat, origLon, static_cast<double>(pairs.front().heightKm));
+  out->latSpacingDeg = dLat;
+  out->lonSpacingDeg = dLon;
+  out->numLayers = pairs.size();
+  out->numLats = rows;
+  out->numLons = cols;
+  out->heightsKm.reserve(pairs.size());
+  out->layers.reserve(pairs.size());
+  for (auto& p : pairs) {
+    out->heightsKm.push_back(p.heightKm);
+    out->layers.push_back(std::move(p.grid));
+  }
+  return out;
+}
+
 bool RgRapioService::resolveRecord(const std::string& sourceName, const RecordEntry& entry,
                                    rapio::Record& outRec) const
 {
@@ -687,6 +771,10 @@ bool RgRapioService::loadProductFromRecord(const rapio::Record& rec, RgProductDa
     outData.radial = convertRadialSet(*rs);
     if (!outData.radial) return false;
     outData.kind = RgProductData::Kind::Radial;
+  } else if (const auto* llhg = dynamic_cast<const rapio::LatLonHeightGrid*>(dt.get())) {
+    outData.heightGrid = convertLatLonHeightGrid(*llhg);
+    if (!outData.heightGrid) return false;
+    outData.kind = RgProductData::Kind::LatLonHeightGrid;
   } else if (const auto* llg = dynamic_cast<const rapio::LatLonGrid*>(dt.get())) {
     outData.grid = convertLatLonGrid(*llg);
     if (!outData.grid) return false;
@@ -791,6 +879,7 @@ bool RgRapioService::loadVolumeFromRecords(const std::vector<rapio::Record>& vol
 
   std::vector<std::shared_ptr<rapio::RadialSet>> radialSlices;
   std::vector<std::shared_ptr<rapio::LatLonGrid>> llgSlices;
+  std::shared_ptr<rapio::LatLonHeightGrid> singleLlhg;
   std::vector<std::string> recLines;
   recLines.reserve(volRecs.size());
 
@@ -820,6 +909,16 @@ bool RgRapioService::loadVolumeFromRecords(const std::vector<rapio::Record>& vol
         norm->stormMotionAdjust(srmSpeedMs, srmDirectionDeg);
       }
       radialSlices.push_back(std::move(norm));
+    } else if (auto llhg = std::dynamic_pointer_cast<rapio::LatLonHeightGrid>(dt)) {
+      if (llhg->getNumLayers() > 0 && llhg->getNumLats() > 0 && llhg->getNumLons() > 0) {
+        if (auto conv = convertLatLonHeightGrid(*llhg)) {
+          outVol.gridSlices.reserve(outVol.gridSlices.size() + conv->layers.size());
+          for (auto& slice : conv->layers) {
+            outVol.gridSlices.push_back(std::move(slice));
+          }
+          if (!singleLlhg) singleLlhg = llhg;
+        }
+      }
     } else if (auto llg = std::dynamic_pointer_cast<rapio::LatLonGrid>(dt)) {
       if (llg->getNumLats() == 0 || llg->getNumLons() == 0) continue;
       llgSlices.push_back(std::move(llg));
@@ -846,19 +945,28 @@ bool RgRapioService::loadVolumeFromRecords(const std::vector<rapio::Record>& vol
       outVol.radarHeightKm = loc.heightKm;
       outVol.hasRadarLoc = true;
     }
-  } else if (!llgSlices.empty()) {
-    std::sort(llgSlices.begin(), llgSlices.end(),
-              [](const std::shared_ptr<rapio::LatLonGrid>& a,
-                 const std::shared_ptr<rapio::LatLonGrid>& b) {
-                return a->getLocation().getHeightKM() < b->getLocation().getHeightKM();
-              });
-    for (const auto& llg : llgSlices) {
-      if (auto conv = convertLatLonGrid(*llg)) {
-        outVol.gridSlices.push_back(std::move(conv));
+  } else if (!outVol.gridSlices.empty() || !llgSlices.empty()) {
+    if (!llgSlices.empty()) {
+      std::sort(llgSlices.begin(), llgSlices.end(),
+                [](const std::shared_ptr<rapio::LatLonGrid>& a,
+                   const std::shared_ptr<rapio::LatLonGrid>& b) {
+                  return a->getLocation().getHeightKM() < b->getLocation().getHeightKM();
+                });
+      for (const auto& llg : llgSlices) {
+        if (auto conv = convertLatLonGrid(*llg)) {
+          outVol.gridSlices.push_back(std::move(conv));
+        }
       }
+      firstDt = llgSlices.front();
+    } else if (singleLlhg) {
+      std::sort(outVol.gridSlices.begin(), outVol.gridSlices.end(),
+                [](const std::shared_ptr<RgGridData>& a,
+                   const std::shared_ptr<RgGridData>& b) {
+                  return a->origin.heightKm < b->origin.heightKm;
+                });
+      firstDt = singleLlhg;
     }
     if (!outVol.gridSlices.empty()) {
-      firstDt = llgSlices.front();
       const auto& g0 = *outVol.gridSlices.front();
       outVol.radarLat = g0.origin.latDeg - 0.5 * static_cast<double>(g0.numLats) * g0.latSpacingDeg;
       outVol.radarLon = g0.origin.lonDeg + 0.5 * static_cast<double>(g0.numLons) * g0.lonSpacingDeg;

@@ -363,6 +363,70 @@ bool readGrid(BinReader& r, std::shared_ptr<RgGridData>& outGrid)
   return true;
 }
 
+void writeHeightGrid(BinWriter& w, const RgHeightGridData& hg)
+{
+  w.writeF64(hg.origin.latDeg);
+  w.writeF64(hg.origin.lonDeg);
+  w.writeF64(hg.origin.heightKm);
+  w.writeF64(hg.latSpacingDeg);
+  w.writeF64(hg.lonSpacingDeg);
+  const uint32_t nLayers = static_cast<uint32_t>(hg.layers.size());
+  w.writeU32(nLayers);
+  w.writeU32(static_cast<uint32_t>(hg.numLats));
+  w.writeU32(static_cast<uint32_t>(hg.numLons));
+  w.writeF32Vec(hg.heightsKm);
+  for (uint32_t z = 0; z < nLayers; ++z) {
+    if (hg.layers[z]) {
+      w.writeF32Vec(hg.layers[z]->values);
+    } else {
+      std::vector<float> empty;
+      w.writeF32Vec(empty);
+    }
+  }
+}
+
+bool readHeightGrid(BinReader& r, std::shared_ptr<RgHeightGridData>& outHg)
+{
+  auto hg = std::make_shared<RgHeightGridData>();
+  uint32_t nLayers = 0, nLats = 0, nLons = 0;
+  if (!r.readF64(hg->origin.latDeg) ||
+      !r.readF64(hg->origin.lonDeg) ||
+      !r.readF64(hg->origin.heightKm) ||
+      !r.readF64(hg->latSpacingDeg) ||
+      !r.readF64(hg->lonSpacingDeg) ||
+      !r.readU32(nLayers) ||
+      !r.readU32(nLats) ||
+      !r.readU32(nLons)) {
+    return false;
+  }
+  if (nLayers == 0 || nLayers > 512u || nLats == 0 || nLons == 0 ||
+      nLats > 65536u || nLons > 65536u) {
+    return false;
+  }
+  hg->numLayers = nLayers;
+  hg->numLats = nLats;
+  hg->numLons = nLons;
+  if (!r.readF32Vec(hg->heightsKm, 512u) || hg->heightsKm.size() != nLayers) {
+    return false;
+  }
+  const size_t expectedCells = static_cast<size_t>(nLats) * static_cast<size_t>(nLons);
+  hg->layers.reserve(nLayers);
+  for (uint32_t z = 0; z < nLayers; ++z) {
+    auto slice = std::make_shared<RgGridData>();
+    slice->origin = RgLLH(hg->origin.latDeg, hg->origin.lonDeg, static_cast<double>(hg->heightsKm[z]));
+    slice->latSpacingDeg = hg->latSpacingDeg;
+    slice->lonSpacingDeg = hg->lonSpacingDeg;
+    slice->numLats = nLats;
+    slice->numLons = nLons;
+    if (!r.readF32Vec(slice->values) || slice->values.size() != expectedCells) {
+      return false;
+    }
+    hg->layers.push_back(std::move(slice));
+  }
+  outHg = std::move(hg);
+  return true;
+}
+
 bool unwrapPayload(const uint8_t* data, size_t size, std::vector<uint8_t>& tmp,
                    const uint8_t*& outPtr, size_t& outLen)
 {
@@ -555,6 +619,9 @@ bool rgEncodeProductBinary(const RgProductData& data, std::vector<uint8_t>& outG
   } else if (data.kind == RgProductData::Kind::LatLonGrid && data.grid) {
     w.writeU8(2);
     writeGrid(w, *data.grid);
+  } else if (data.kind == RgProductData::Kind::LatLonHeightGrid && data.heightGrid) {
+    w.writeU8(3);
+    writeHeightGrid(w, *data.heightGrid);
   } else {
     w.writeU8(0);
   }
@@ -579,7 +646,7 @@ bool rgDecodeProductBinary(const uint8_t* data, size_t size, RgProductData& outD
       !r.readU8(kind)) {
     return false;
   }
-  if (kind > static_cast<uint8_t>(RgProductData::Kind::LatLonGrid)) return false;
+  if (kind > static_cast<uint8_t>(RgProductData::Kind::LatLonHeightGrid)) return false;
   outData.kind = static_cast<RgProductData::Kind>(kind);
 
   if (!r.readString(outData.typeName) ||
@@ -600,6 +667,9 @@ bool rgDecodeProductBinary(const uint8_t* data, size_t size, RgProductData& outD
   } else if (payloadTag == 2) {
     if (!readGrid(r, outData.grid)) return false;
     outData.kind = RgProductData::Kind::LatLonGrid;
+  } else if (payloadTag == 3) {
+    if (!readHeightGrid(r, outData.heightGrid)) return false;
+    outData.kind = RgProductData::Kind::LatLonHeightGrid;
   } else if (payloadTag != 0) {
     return false;
   }

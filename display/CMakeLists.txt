@@ -101,6 +101,7 @@ add_library(rgui_core STATIC
   rgControlPanel.cpp
   rgModals.cpp
   rgVSlice.cpp
+  rgVSliceExport.cpp
   rgVSliceView.cpp
 )
 target_compile_features(rgui_core PUBLIC cxx_std_17)

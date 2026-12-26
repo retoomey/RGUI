@@ -12,6 +12,7 @@
 #include "rgSnapshot.h"
 #include "rgTypes.h"
 #include "rgVSlice.h"
+#include "rgVSliceExport.h"
 
 #include <SDL.h>
 #include "imgui.h"
@@ -65,6 +66,10 @@ struct ProductLayer
   bool productSelected = false;
   uint64_t selectSeq = 0;
   bool pendingCenterCamera = false;
+  int heightLayerIdx = 0;
+  int heightLayerStride = 1;
+  bool hasTargetHeightKm = false;
+  double targetHeightKm = 0.0;
 };
 
 struct BaseMapState
@@ -385,7 +390,9 @@ private:
   bool isPaneToolsPinnedTo(const DisplayPane& pane, const ProductLayer& layer) const;
   const ProductLayer* resolvePaneSliceTarget(const DisplayPane& pane) const;
   const LoadedProduct* resolvePaneLegendProduct(const DisplayPane& pane);
-  const LoadedProduct* resolvePaneLatLonGridProduct(const DisplayPane& pane);
+  const LoadedProduct* resolvePaneLatLonGridProduct(const DisplayPane& pane, int* outHeightLayerIdx = nullptr);
+  void setLayerHeightIndex(DisplayPane& pane, int layerIdx, int newHeightIdx, bool propagateToGroup);
+  void syncGroupHeightLayer(const DisplayPane& sourcePane, double heightKm, const std::string& sourceName);
   SliceSupportStatus evaluateProductSliceSupport(const ProductLayer& layer, std::string& outDetail) const;
   void updatePaneSliceVolumeAndBuffers(DisplayPane& pane, double dtSec);
   void syncOtherCameras(const DisplayPane& sourcePane);
@@ -405,6 +412,13 @@ private:
   std::string formatStatusPattern(const std::string& pattern, const DisplayPane& pane,
                                   const ProductLayer* layer, const LoadedProduct* loaded) const;
   std::string calcDefaultSnapshotPath(const DisplayPane& pane) const;
+  std::string calcDefaultVSliceExportPath(const DisplayPane& pane, const char* ext) const;
+  VSliceHighlight computePaneVSliceHighlight(const DisplayPane& pane,
+                                             std::string* outLabel = nullptr) const;
+  void openVSlicePngExportModal(const DisplayPane& pane);
+  void openVSlicePythonExportModal(const DisplayPane& pane);
+  bool executeVSlicePythonExport(const DisplayPane& pane, const std::string& path,
+                                 std::string& outError);
   void drawPaneContextMenu(DisplayPane& pane, size_t paneIdx, int& pendingSwapIdx);
 
   void drawMainMenuBar();
@@ -418,7 +432,7 @@ private:
   void drawPaneColorKeyVertical(ImDrawList* dl, const ImVec2& minPt, const ImVec2& maxPt,
                                 const RgColorMap& cm, float stripW);
   void drawOutlinedText(ImDrawList* dl, const ImVec2& pos, ImU32 color, const char* text);
-  void drawPaneTable2D(DisplayPane& pane, const LoadedProduct* loaded,
+  void drawPaneTable2D(DisplayPane& pane, const LoadedProduct* loaded, int heightLayerIdx,
                        const ImVec2& minPt, const ImVec2& maxPt, bool& wantActivatePane);
   const LoadedProduct* findPaneTableProduct(const DisplayPane& pane,
                                             const ProductLayer** outLayer = nullptr);
@@ -434,6 +448,7 @@ private:
 
   void drawLeftSubViewColumn(DisplayPane& pane,
                              const LoadedProduct* tableLoaded,
+                             int tableHeightLayerIdx,
                              const ImVec2& minPt, const ImVec2& maxPt,
                              bool& wantActivatePane,
                              ReadoutPoint3D& outHoverWorldPt,
@@ -611,13 +626,39 @@ private:
   int mySnapshotPaneId = -1;
   char mySnapshotPathBuf[512] = {};
   std::string mySnapshotError;
+  enum class SnapshotRegion : int
+  {
+    FullPane = 0,
+    VSlicePanelFull,
+    VSlicePanelNoSlider,
+    VSliceDataOnly
+  };
   struct PendingSnapshot
   {
     bool active = false;
     int paneId = -1;
+    SnapshotRegion region = SnapshotRegion::FullPane;
+    bool useCustomSize = false;
+    int customW = 0;
+    int customH = 0;
     std::string path;
     int framesDelay = 0;
   } myPendingSnapshot;
+  bool myShowVSlicePngModal = false;
+  int myVSlicePngPaneId = -1;
+  char myVSlicePngPathBuf[512] = {};
+  int myVSlicePngRegion = 0;
+  bool myVSlicePngHideHeightBar = true;
+  bool myVSlicePngCustomSize = false;
+  int myVSlicePngWidth = 1000;
+  int myVSlicePngHeight = 600;
+  std::string myVSlicePngError;
+  bool myShowVSlicePyModal = false;
+  int myVSlicePyPaneId = -1;
+  char myVSlicePyPathBuf[512] = {};
+  char myVSlicePyTitleBuf[256] = {};
+  VSlicePythonExportOptions myVSlicePyOpts;
+  std::string myVSlicePyError;
   bool myShowDeletePaneConfirm = false;
   int myDeletePaneId = -1;
   bool myShowCloseConfirmModal = false;

@@ -1115,6 +1115,7 @@ void wg_Renderer::retireSliceGPU(SliceGPU& gpu)
   if (gpu.ibuf.id != SG_INVALID_ID) myRetiredBuffers.push_back(gpu.ibuf);
   if (gpu.borderVbuf.id != SG_INVALID_ID) myRetiredBuffers.push_back(gpu.borderVbuf);
   if (gpu.groundBorderVbuf.id != SG_INVALID_ID) myRetiredBuffers.push_back(gpu.groundBorderVbuf);
+  if (gpu.highlightVbuf.id != SG_INVALID_ID) myRetiredBuffers.push_back(gpu.highlightVbuf);
   gpu = SliceGPU{};
 }
 
@@ -1163,9 +1164,14 @@ void wg_Renderer::syncSliceGPU(SliceGPU& gpu, int texW, int texH,
       myRetiredBuffers.push_back(gpu.groundBorderVbuf);
       gpu.groundBorderVbuf = {0};
     }
+    if (gpu.highlightVbuf.id != SG_INVALID_ID) {
+      myRetiredBuffers.push_back(gpu.highlightVbuf);
+      gpu.highlightVbuf = {0};
+    }
     gpu.indexCount = 0;
     gpu.borderVertCount = 0;
     gpu.groundBorderVertCount = 0;
+    gpu.highlightVertCount = 0;
 
     if (!mesh.posUvVerts.empty() && !mesh.indices.empty()) {
       sg_buffer_desc vbd = {};
@@ -1206,6 +1212,17 @@ void wg_Renderer::syncSliceGPU(SliceGPU& gpu, int texW, int texH,
       }
     }
 
+    if (!mesh.highlightLineVerts.empty()) {
+      sg_buffer_desc hbd = {};
+      hbd.usage.vertex_buffer = true;
+      hbd.data = sg_range{mesh.highlightLineVerts.data(), mesh.highlightLineVerts.size() * sizeof(float)};
+      hbd.label = "wg_slice_highlight_vb";
+      gpu.highlightVbuf = sg_make_buffer(&hbd);
+      if (gpu.highlightVbuf.id != SG_INVALID_ID) {
+        gpu.highlightVertCount = static_cast<int>(mesh.highlightLineVerts.size() / 3);
+      }
+    }
+
     gpu.uploadedMeshGen = meshGen;
   }
 
@@ -1230,6 +1247,7 @@ void wg_Renderer::destroyProduct(ProductGPU& p)
   if (p.vbuf.id != SG_INVALID_ID) sg_destroy_buffer(p.vbuf);
   if (p.ibuf.id != SG_INVALID_ID) sg_destroy_buffer(p.ibuf);
   if (p.legendVbuf.id != SG_INVALID_ID) sg_destroy_buffer(p.legendVbuf);
+  if (p.heightFrameVbuf.id != SG_INVALID_ID) sg_destroy_buffer(p.heightFrameVbuf);
   p = ProductGPU{};
 }
 
@@ -1240,6 +1258,7 @@ void wg_Renderer::retireProduct(ProductGPU& p)
   if (p.vbuf.id != SG_INVALID_ID) myRetiredBuffers.push_back(p.vbuf);
   if (p.ibuf.id != SG_INVALID_ID) myRetiredBuffers.push_back(p.ibuf);
   if (p.legendVbuf.id != SG_INVALID_ID) myRetiredBuffers.push_back(p.legendVbuf);
+  if (p.heightFrameVbuf.id != SG_INVALID_ID) myRetiredBuffers.push_back(p.heightFrameVbuf);
   p = ProductGPU{};
 }
 
@@ -1402,13 +1421,14 @@ void wg_Renderer::onEarthTextureLoaded(RequestId reqId, const std::string& mapId
 }
 
 void wg_Renderer::buildRadialLegendBuffer(ProductGPU& gpu, const RgRadialData& rs,
-                                          bool flatMode, float legendGapKm)
+                                          bool flatMode, float legendGapKm, double heightScale)
 {
   if (gpu.legendVbuf.id != SG_INVALID_ID) return;
   const size_t nRads = rs.numRadials;
   const size_t maxGates = rs.numGates;
   if (nRads == 0 || maxGates == 0) return;
   const int texH = static_cast<int>(std::min<size_t>(maxGates, 4096));
+  const double hs = std::max(1.0, heightScale);
 
   const double er = earthRadiusKm();
   const RgLLH& radLoc = rs.radarLocation;
@@ -1442,10 +1462,11 @@ void wg_Renderer::buildRadialLegendBuffer(ProductGPU& gpu, const RgRadialData& r
     Vec3d surfDir = dirH * cosE + uz * sinE;
     Vec3d p = center + surfDir * rngKm;
     double len = p.norm();
-    if (flatMode || len < er + 0.45) {
+    if (flatMode) {
       p = p.unit() * (er + 0.45);
     } else {
-      p = p + p.unit() * 0.2;
+      const double hKm = std::max(0.25, (len - er) * hs) + 0.2;
+      p = p.unit() * (er + hKm);
     }
     return { static_cast<float>(p.x), static_cast<float>(p.y), static_cast<float>(p.z) };
   };
@@ -1490,7 +1511,8 @@ void wg_Renderer::buildRadialLegendBuffer(ProductGPU& gpu, const RgRadialData& r
 }
 
 void wg_Renderer::buildLatLonGridLegendBuffer(ProductGPU& gpu, const RgGridData& llg,
-                                              bool flatMode, int mode, int divisions, float stepDeg)
+                                              bool flatMode, int mode, int divisions, float stepDeg,
+                                              double heightScale)
 {
   if (gpu.legendVbuf.id != SG_INVALID_ID) return;
   if (llg.numLats == 0 || llg.numLons == 0) return;
@@ -1508,7 +1530,8 @@ void wg_Renderer::buildLatLonGridLegendBuffer(ProductGPU& gpu, const RgGridData&
   const double maxLat = latLines.back();
   const double minLon = lonLines.front();
   const double maxLon = lonLines.back();
-  const double htKm = flatMode ? 0.45 : std::max(0.45, llg.origin.heightKm + 0.45);
+  const double hs = std::max(1.0, heightScale);
+  const double htKm = flatMode ? 0.45 : (std::max(0.25, llg.origin.heightKm * hs) + 0.15);
 
   const int subLon = std::clamp(static_cast<int>(std::ceil((maxLon - minLon) * 1.5)), 8, 96);
   const int subLat = std::clamp(static_cast<int>(std::ceil((maxLat - minLat) * 1.5)), 8, 96);
@@ -1561,16 +1584,24 @@ void wg_Renderer::buildLatLonGridLegendBuffer(ProductGPU& gpu, const RgGridData&
 }
 
 const wg_Renderer::ProductGPU* wg_Renderer::getOrCreateProduct(
-  const LoadedProduct& prod, bool flatMode, bool needLegend, const RenderPaneParams& params)
+  const LoadedProduct& prod, int heightLayerIdx, bool flatMode, bool needLegend, const RenderPaneParams& params)
 {
   if (!prod.data.isValid() || !prod.colorMap) return nullptr;
+
+  const RgGridData* llg = prod.data.activeGrid(heightLayerIdx);
+  const bool isLLHG = (prod.data.kind == RgProductData::Kind::LatLonHeightGrid && prod.data.heightGrid);
+  const int clampedLayer = isLLHG ? static_cast<int>(prod.data.heightGrid->clampLayer(heightLayerIdx)) : 0;
 
   const float clampedGap = std::clamp(params.legendGridGapKm, 2.0f, 1000.0f);
   const int clampedMode = std::clamp(params.llgGridMode, 0, 1);
   const int clampedDiv = std::clamp(params.llgGridDivisions, 1, 40);
   const float clampedStep = std::clamp(params.llgGridStepDeg, 0.05f, 30.0f);
+  const int clampedHeightScale = std::clamp(params.heightScale, 1, 20);
+  const double hs = static_cast<double>(clampedHeightScale);
   ++myUseTick;
-  const std::string key = std::to_string(prod.generationId) + (flatMode ? "|F" : "|3");
+  const std::string key = std::to_string(prod.generationId) + (flatMode ? "|F" : "|3") +
+                          (isLLHG ? ("|L" + std::to_string(clampedLayer)) : "") +
+                          ((!flatMode && clampedHeightScale > 1) ? ("|H" + std::to_string(clampedHeightScale)) : "");
   auto it = myProductCache.find(key);
   if (it != myProductCache.end()) {
     it->second.lastUsedTick = myUseTick;
@@ -1583,9 +1614,9 @@ const wg_Renderer::ProductGPU* wg_Renderer::getOrCreateProduct(
           it->second.legendVertCount = 0;
         }
         if (it->second.legendVbuf.id == SG_INVALID_ID) {
-          buildRadialLegendBuffer(it->second, *prod.data.radial, flatMode, clampedGap);
+          buildRadialLegendBuffer(it->second, *prod.data.radial, flatMode, clampedGap, hs);
         }
-      } else if (prod.data.kind == RgProductData::Kind::LatLonGrid && prod.data.grid) {
+      } else if (llg) {
         const bool llgDirty =
           (it->second.llgGridMode != clampedMode) ||
           (clampedMode == 0 && it->second.llgGridDivisions != clampedDiv) ||
@@ -1596,8 +1627,8 @@ const wg_Renderer::ProductGPU* wg_Renderer::getOrCreateProduct(
           it->second.legendVertCount = 0;
         }
         if (it->second.legendVbuf.id == SG_INVALID_ID) {
-          buildLatLonGridLegendBuffer(it->second, *prod.data.grid, flatMode,
-                                      clampedMode, clampedDiv, clampedStep);
+          buildLatLonGridLegendBuffer(it->second, *llg, flatMode,
+                                      clampedMode, clampedDiv, clampedStep, hs);
         }
       }
     }
@@ -1606,7 +1637,6 @@ const wg_Renderer::ProductGPU* wg_Renderer::getOrCreateProduct(
 
   // Validate product type and non-empty geometry BEFORE inserting into cache
   const RgRadialData* rs = (prod.data.kind == RgProductData::Kind::Radial) ? prod.data.radial.get() : nullptr;
-  const RgGridData* llg = (prod.data.kind == RgProductData::Kind::LatLonGrid) ? prod.data.grid.get() : nullptr;
   size_t rsMaxGates = 0;
   if (rs) {
     if (rs->numRadials == 0 || rs->numGates == 0 || rs->values.empty()) return nullptr;
@@ -1707,8 +1737,11 @@ const wg_Renderer::ProductGPU* wg_Renderer::getOrCreateProduct(
         Vec3d surfDir = dirH * cosE + uz * sinE;
         Vec3d p = center + surfDir * rangeKm;
         double len = p.norm();
-        if (flatMode || len < er + 0.25) {
+        if (flatMode) {
           p = p.unit() * (er + 0.25);
+        } else {
+          const double hKm = std::max(0.25, (len - er) * hs);
+          p = p.unit() * (er + hKm);
         }
         verts.push_back({
           static_cast<float>(p.x),
@@ -1745,7 +1778,7 @@ const wg_Renderer::ProductGPU* wg_Renderer::getOrCreateProduct(
     gpu.indexCount = static_cast<int>(indices.size());
 
     if (needLegend) {
-      buildRadialLegendBuffer(gpu, *rs, flatMode, clampedGap);
+      buildRadialLegendBuffer(gpu, *rs, flatMode, clampedGap, hs);
     }
   } else if (llg) {
     const size_t rows = llg->numLats;
@@ -1787,7 +1820,7 @@ const wg_Renderer::ProductGPU* wg_Renderer::getOrCreateProduct(
     const double dLon = llg->lonSpacingDeg;
     const double latSE = latNW - static_cast<double>(rows) * dLat;
     const double lonSE = lonNW + static_cast<double>(cols) * dLon;
-    const double htKm = flatMode ? 0.25 : std::max(0.25, orig.heightKm + 0.25);
+    const double htKm = flatMode ? 0.25 : std::max(0.25, orig.heightKm * hs);
 
     const int subLat = std::clamp(static_cast<int>(std::ceil(std::abs(latNW - latSE) * 3.0)), 8, 128);
     const int subLon = std::clamp(static_cast<int>(std::ceil(std::abs(lonSE - lonNW) * 3.0)), 8, 128);
@@ -1837,8 +1870,46 @@ const wg_Renderer::ProductGPU* wg_Renderer::getOrCreateProduct(
     gpu.ibuf = sg_make_buffer(&ibd);
     gpu.indexCount = static_cast<int>(indices.size());
 
+    if (isLLHG && !flatMode && orig.heightKm > 0.25) {
+      std::vector<VertexPos> frameVerts;
+      constexpr int kEdgeSteps = 16;
+      frameVerts.reserve((4 * kEdgeSteps * 2 + 4) * 2);
+      auto pushSeg = [&](const Vec3d& a, const Vec3d& b) {
+        frameVerts.push_back({ static_cast<float>(a.x), static_cast<float>(a.y), static_cast<float>(a.z) });
+        frameVerts.push_back({ static_cast<float>(b.x), static_cast<float>(b.y), static_cast<float>(b.z) });
+      };
+      auto pushPerimeter = [&](double hKm) {
+        auto pushEdge = [&](double latA, double lonA, double latB, double lonB) {
+          for (int k = 0; k < kEdgeSteps; ++k) {
+            const double t0 = static_cast<double>(k) / kEdgeSteps;
+            const double t1 = static_cast<double>(k + 1) / kEdgeSteps;
+            pushSeg(latLonHeightToECEF(latA + (latB - latA) * t0, lonA + (lonB - lonA) * t0, hKm),
+                    latLonHeightToECEF(latA + (latB - latA) * t1, lonA + (lonB - lonA) * t1, hKm));
+          }
+        };
+        pushEdge(latNW, lonNW, latNW, lonSE);
+        pushEdge(latNW, lonSE, latSE, lonSE);
+        pushEdge(latSE, lonSE, latSE, lonNW);
+        pushEdge(latSE, lonNW, latNW, lonNW);
+      };
+      pushPerimeter(htKm);
+      pushPerimeter(0.35);
+      pushSeg(latLonHeightToECEF(latNW, lonNW, 0.35), latLonHeightToECEF(latNW, lonNW, htKm));
+      pushSeg(latLonHeightToECEF(latNW, lonSE, 0.35), latLonHeightToECEF(latNW, lonSE, htKm));
+      pushSeg(latLonHeightToECEF(latSE, lonSE, 0.35), latLonHeightToECEF(latSE, lonSE, htKm));
+      pushSeg(latLonHeightToECEF(latSE, lonNW, 0.35), latLonHeightToECEF(latSE, lonNW, htKm));
+      sg_buffer_desc fbd = {};
+      fbd.usage.vertex_buffer = true;
+      fbd.data = sg_range{frameVerts.data(), frameVerts.size() * sizeof(VertexPos)};
+      fbd.label = "wg_llhg_frame_vb";
+      gpu.heightFrameVbuf = sg_make_buffer(&fbd);
+      if (gpu.heightFrameVbuf.id != SG_INVALID_ID) {
+        gpu.heightFrameVertCount = static_cast<int>(frameVerts.size());
+      }
+    }
+
     if (needLegend) {
-      buildLatLonGridLegendBuffer(gpu, *llg, flatMode, clampedMode, clampedDiv, clampedStep);
+      buildLatLonGridLegendBuffer(gpu, *llg, flatMode, clampedMode, clampedDiv, clampedStep, hs);
     }
   }
 
@@ -2137,8 +2208,8 @@ void wg_Renderer::renderPane(PaneFBO& fbo, const RenderPaneParams& params)
   for (size_t pi = 0; pi < params.products.size(); ++pi) {
     const auto& layer = params.products[pi];
     if (!layer.visible || !layer.product) continue;
-    prodGpus[pi] = getOrCreateProduct(*layer.product, params.flatProjection,
-                                      layer.legend, params);
+    prodGpus[pi] = getOrCreateProduct(*layer.product, layer.heightLayerIdx,
+                                      params.flatProjection, layer.legend, params);
   }
 
   std::vector<const ShapefileGPU*> shpGpus(params.maps.size(), nullptr);
@@ -2238,6 +2309,16 @@ void wg_Renderer::renderPane(PaneFBO& fbo, const RenderPaneParams& params)
       sg_apply_uniforms(1, sg_range{&col, sizeof(col)});
       sg_draw(0, sl.gpu->borderVertCount, 1);
     }
+    if (sl.gpu->highlightVbuf.id != SG_INVALID_ID && sl.gpu->highlightVertCount > 0) {
+      sg_apply_pipeline(myLinePip);
+      sg_bindings lbind = {};
+      lbind.vertex_buffers[0] = sl.gpu->highlightVbuf;
+      sg_apply_bindings(&lbind);
+      sg_apply_uniforms(0, sg_range{&vsParams, sizeof(vsParams)});
+      FsTintParams col = {{sl.highlightColor[0], sl.highlightColor[1], sl.highlightColor[2], sl.highlightColor[3]}};
+      sg_apply_uniforms(1, sg_range{&col, sizeof(col)});
+      sg_draw(0, sl.gpu->highlightVertCount, 1);
+    }
   };
 
   auto drawProductsAndCappi = [&]() {
@@ -2263,6 +2344,17 @@ void wg_Renderer::renderPane(PaneFBO& fbo, const RenderPaneParams& params)
       FsTintParams tint = {{1.0f, 1.0f, 1.0f, layer.opacity}};
       sg_apply_uniforms(1, sg_range{&tint, sizeof(tint)});
       sg_draw(0, pgpu->indexCount, 1);
+
+      if (pgpu->heightFrameVbuf.id != SG_INVALID_ID && pgpu->heightFrameVertCount > 0) {
+        sg_apply_pipeline(myLinePip);
+        sg_bindings fbind = {};
+        fbind.vertex_buffers[0] = pgpu->heightFrameVbuf;
+        sg_apply_bindings(&fbind);
+        sg_apply_uniforms(0, sg_range{&vsParams, sizeof(vsParams)});
+        FsTintParams fcol = {{ 0.45f, 0.85f, 1.0f, 0.38f * std::clamp(layer.opacity, 0.0f, 1.0f) }};
+        sg_apply_uniforms(1, sg_range{&fcol, sizeof(fcol)});
+        sg_draw(0, pgpu->heightFrameVertCount, 1);
+      }
     }
 
     // 3D CAPPI slices (drawn with products so overlay stack order applies cleanly)
@@ -2331,7 +2423,11 @@ void wg_Renderer::renderPane(PaneFBO& fbo, const RenderPaneParams& params)
     for (size_t pi = 0; pi < params.products.size(); ++pi) {
       const auto& layer = params.products[pi];
       if (!layer.visible || !layer.legend || !layer.product) continue;
-      if (layer.product->data.kind != targetKind) continue;
+      const bool matchKind =
+        (layer.product->data.kind == targetKind) ||
+        (targetKind == RgProductData::Kind::LatLonGrid &&
+         layer.product->data.kind == RgProductData::Kind::LatLonHeightGrid);
+      if (!matchKind) continue;
       const ProductGPU* pgpu = prodGpus[pi];
       if (!pgpu || !pgpu->valid || pgpu->legendVbuf.id == SG_INVALID_ID || pgpu->legendVertCount <= 0) {
         continue;

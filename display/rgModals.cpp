@@ -718,6 +718,10 @@ void wg_App::drawModals()
       } else {
         myPendingSnapshot.active = true;
         myPendingSnapshot.paneId = mySnapshotPaneId;
+        myPendingSnapshot.region = SnapshotRegion::FullPane;
+        myPendingSnapshot.useCustomSize = mySnapshotPrefs.customSize;
+        myPendingSnapshot.customW = mySnapshotPrefs.width;
+        myPendingSnapshot.customH = mySnapshotPrefs.height;
         myPendingSnapshot.path = mySnapshotPathBuf;
         myPendingSnapshot.framesDelay = 1;
         ImGui::CloseCurrentPopup();
@@ -725,6 +729,261 @@ void wg_App::drawModals()
     }
     ImGui::SameLine();
     if (ImGui::Button("Cancel", ImVec2(modalBtnW("Cancel"), 0.0f))) ImGui::CloseCurrentPopup();
+    ImGui::EndPopup();
+  }
+
+  // Export VSlice Screenshot (PNG) Modal
+  if (myShowVSlicePngModal) {
+    ImGui::OpenPopup("Export VSlice Screenshot");
+    myShowVSlicePngModal = false;
+  }
+  ImGui::SetNextWindowPos(vp->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+  if (ImGui::BeginPopupModal("Export VSlice Screenshot", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+    const DisplayPane* vsPane = nullptr;
+    for (const auto& p : myPanes) {
+      if (p.id == myVSlicePngPaneId) {
+        vsPane = &p;
+        break;
+      }
+    }
+    if (myPlatform.isWebPlatform()) {
+      ImGui::TextDisabled("Triggers a browser PNG download of the 2D Vertical Slice.");
+    } else {
+      ImGui::TextUnformatted("Save 2D Vertical Slice screenshot as PNG (or .ppm):");
+    }
+    ImGui::SetNextItemWidth(std::min(430.0f * s, vp->WorkSize.x * 0.75f));
+    if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
+    const bool enterPressed = ImGui::InputText("Filename##vspng_file", myVSlicePngPathBuf,
+                                               sizeof(myVSlicePngPathBuf),
+                                               ImGuiInputTextFlags_EnterReturnsTrue);
+
+    ImGui::Spacing();
+    ImGui::RadioButton("Full VSlice Panel (axes & labels)##vspng_full", &myVSlicePngRegion, 0);
+    ImGui::RadioButton("Data Area Only##vspng_data", &myVSlicePngRegion, 1);
+
+    if (myVSlicePngRegion == 0) {
+      ImGui::Indent(18.0f * s);
+      ImGui::Checkbox("Hide right height bar##vspng_noslider", &myVSlicePngHideHeightBar);
+      if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("Crops out the interactive blue height slider on the right edge for cleaner figures.");
+      }
+      ImGui::Unindent(18.0f * s);
+    }
+
+    if (vsPane) {
+      const SliceRect2f& vr = vsPane->slice.lastVSliceViewRect;
+      const SliceRect2f& dr = vsPane->slice.lastVSliceDataRect;
+      float w = 0.0f, h = 0.0f;
+      if (myVSlicePngRegion == 1 && dr.valid()) {
+        w = dr.x1 - dr.x0;
+        h = dr.y1 - dr.y0;
+      } else if (vr.valid()) {
+        const float rx1 = (myVSlicePngRegion == 0 && myVSlicePngHideHeightBar && dr.valid())
+                            ? std::min(vr.x1, dr.x1 + 4.0f)
+                            : vr.x1;
+        w = rx1 - vr.x0;
+        h = vr.y1 - vr.y0;
+      }
+      if (w > 1.0f && h > 1.0f) {
+        ImGui::TextDisabled("Native capture size: %d x %d px (before DPI scaling)",
+                            static_cast<int>(std::lround(w)),
+                            static_cast<int>(std::lround(h)));
+      }
+    }
+
+    ImGui::Checkbox("Custom output size##vspng_cust", &myVSlicePngCustomSize);
+    if (myVSlicePngCustomSize) {
+      ImGui::SameLine();
+      ImGui::SetNextItemWidth(90.0f * s);
+      ImGui::InputInt("W##vspng_w", &myVSlicePngWidth, 0, 0);
+      ImGui::SameLine();
+      ImGui::SetNextItemWidth(90.0f * s);
+      ImGui::InputInt("H##vspng_h", &myVSlicePngHeight, 0, 0);
+      myVSlicePngWidth = std::clamp(myVSlicePngWidth, 64, 8192);
+      myVSlicePngHeight = std::clamp(myVSlicePngHeight, 64, 8192);
+    }
+
+    if (!myVSlicePngError.empty()) {
+      ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.35f, 1.0f), "%s", myVSlicePngError.c_str());
+    }
+
+    ImGui::Spacing();
+    if (enterPressed || ImGui::Button("Save##vspng_save", ImVec2(modalBtnW("Save"), 0.0f))) {
+      if (myVSlicePngPathBuf[0] == '\0') {
+        myVSlicePngError = "Filename cannot be empty.";
+      } else {
+        myPendingSnapshot.active = true;
+        myPendingSnapshot.paneId = myVSlicePngPaneId;
+        if (myVSlicePngRegion == 1) {
+          myPendingSnapshot.region = SnapshotRegion::VSliceDataOnly;
+        } else if (myVSlicePngHideHeightBar) {
+          myPendingSnapshot.region = SnapshotRegion::VSlicePanelNoSlider;
+        } else {
+          myPendingSnapshot.region = SnapshotRegion::VSlicePanelFull;
+        }
+        myPendingSnapshot.useCustomSize = myVSlicePngCustomSize;
+        myPendingSnapshot.customW = myVSlicePngWidth;
+        myPendingSnapshot.customH = myVSlicePngHeight;
+        myPendingSnapshot.path = myVSlicePngPathBuf;
+        myPendingSnapshot.framesDelay = 1;
+        ImGui::CloseCurrentPopup();
+      }
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Cancel##vspng_cancel", ImVec2(modalBtnW("Cancel"), 0.0f))) {
+      ImGui::CloseCurrentPopup();
+    }
+    ImGui::EndPopup();
+  }
+
+  // Export VSlice to Python / Matplotlib Modal
+  if (myShowVSlicePyModal) {
+    ImGui::OpenPopup("Export VSlice to Python / Matplotlib");
+    myShowVSlicePyModal = false;
+  }
+  ImGui::SetNextWindowPos(vp->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+  if (ImGui::BeginPopupModal("Export VSlice to Python / Matplotlib", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+    const DisplayPane* vsPane = nullptr;
+    for (const auto& p : myPanes) {
+      if (p.id == myVSlicePyPaneId) {
+        vsPane = &p;
+        break;
+      }
+    }
+    if (myPlatform.isWebPlatform()) {
+      ImGui::TextDisabled("Downloads a self-contained .py script (requires numpy + matplotlib).");
+    } else {
+      ImGui::TextUnformatted("Save self-contained Python/Matplotlib script (.py):");
+    }
+    ImGui::SetNextItemWidth(std::min(430.0f * s, vp->WorkSize.x * 0.75f));
+    if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
+    const bool enterPressed = ImGui::InputText("Filename##vspy_file", myVSlicePyPathBuf,
+                                               sizeof(myVSlicePyPathBuf),
+                                               ImGuiInputTextFlags_EnterReturnsTrue);
+
+    ImGui::Spacing();
+    if (ImGui::BeginTable("##vspy_opts_tbl", 2, ImGuiTableFlags_None)) {
+      ImGui::TableSetupColumn("##vspy_lbl", ImGuiTableColumnFlags_WidthFixed, 130.0f * s);
+      ImGui::TableSetupColumn("##vspy_val", ImGuiTableColumnFlags_WidthStretch);
+
+      ImGui::TableNextRow();
+      ImGui::TableSetColumnIndex(0);
+      ImGui::AlignTextToFramePadding();
+      ImGui::TextUnformatted("Sample Grid:");
+      ImGui::TableSetColumnIndex(1);
+      ImGui::SetNextItemWidth(90.0f * s);
+      ImGui::InputInt("W##vspy_gw", &myVSlicePyOpts.gridWidth, 0, 0);
+      ImGui::SameLine();
+      ImGui::SetNextItemWidth(90.0f * s);
+      ImGui::InputInt("H##vspy_gh", &myVSlicePyOpts.gridHeight, 0, 0);
+      myVSlicePyOpts.gridWidth = std::clamp(myVSlicePyOpts.gridWidth, 50, 2000);
+      myVSlicePyOpts.gridHeight = std::clamp(myVSlicePyOpts.gridHeight, 50, 1200);
+
+      ImGui::TableNextRow();
+      ImGui::TableSetColumnIndex(0);
+      ImGui::AlignTextToFramePadding();
+      ImGui::TextUnformatted("Style:");
+      ImGui::TableSetColumnIndex(1);
+      static const char* kThemes[] = { "Paper (White Background)", "Screen (Dark Background)" };
+      ImGui::SetNextItemWidth(230.0f * s);
+      ImGui::Combo("##vspy_theme", &myVSlicePyOpts.theme, kThemes, 2);
+
+      ImGui::TableNextRow();
+      ImGui::TableSetColumnIndex(0);
+      ImGui::AlignTextToFramePadding();
+      ImGui::TextUnformatted("Default Output:");
+      ImGui::TableSetColumnIndex(1);
+      static const char* kFmts[] = { "PNG (Raster)", "PDF (Vector)", "SVG (Vector)", "Interactive Window" };
+      ImGui::SetNextItemWidth(160.0f * s);
+      ImGui::Combo("##vspy_fmt", &myVSlicePyOpts.defaultFormat, kFmts, 4);
+      if (myVSlicePyOpts.defaultFormat == 0) {
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(76.0f * s);
+        ImGui::InputInt("DPI##vspy_dpi", &myVSlicePyOpts.dpi, 0, 0);
+        myVSlicePyOpts.dpi = std::clamp(myVSlicePyOpts.dpi, 72, 1200);
+      }
+
+      ImGui::TableNextRow();
+      ImGui::TableSetColumnIndex(0);
+      ImGui::AlignTextToFramePadding();
+      ImGui::TextUnformatted("Figure Size (in):");
+      ImGui::TableSetColumnIndex(1);
+      ImGui::SetNextItemWidth(90.0f * s);
+      ImGui::InputFloat("W##vspy_fw", &myVSlicePyOpts.figWidthIn, 0.0f, 0.0f, "%.1f");
+      ImGui::SameLine();
+      ImGui::SetNextItemWidth(90.0f * s);
+      ImGui::InputFloat("H##vspy_fh", &myVSlicePyOpts.figHeightIn, 0.0f, 0.0f, "%.1f");
+      myVSlicePyOpts.figWidthIn = std::clamp(myVSlicePyOpts.figWidthIn, 2.0f, 24.0f);
+      myVSlicePyOpts.figHeightIn = std::clamp(myVSlicePyOpts.figHeightIn, 2.0f, 24.0f);
+
+      ImGui::TableNextRow();
+      ImGui::TableSetColumnIndex(0);
+      ImGui::AlignTextToFramePadding();
+      ImGui::TextUnformatted("Units:");
+      ImGui::TableSetColumnIndex(1);
+      int unitIdx = myVSlicePyOpts.englishUnits ? 1 : 0;
+      static const char* kUnits[] = { "Metric (km)", "English (nmi / kft)" };
+      ImGui::SetNextItemWidth(170.0f * s);
+      if (ImGui::Combo("##vspy_units", &unitIdx, kUnits, 2)) {
+        myVSlicePyOpts.englishUnits = (unitIdx == 1);
+      }
+
+      ImGui::TableNextRow();
+      ImGui::TableSetColumnIndex(0);
+      ImGui::AlignTextToFramePadding();
+      ImGui::TextUnformatted("Custom Title:");
+      ImGui::TableSetColumnIndex(1);
+      ImGui::SetNextItemWidth(260.0f * s);
+      ImGui::InputTextWithHint("##vspy_title_txt", "Auto (Source - Product + UTC)",
+                               myVSlicePyTitleBuf, sizeof(myVSlicePyTitleBuf));
+
+      ImGui::EndTable();
+    }
+
+    ImGui::Spacing();
+    if (ImGui::BeginTable("##vspy_chk_tbl", 2, ImGuiTableFlags_None)) {
+      ImGui::TableNextRow();
+      ImGui::TableSetColumnIndex(0);
+      ImGui::Checkbox("Colorbar##vspy_cbar", &myVSlicePyOpts.includeColorbar);
+      ImGui::TableSetColumnIndex(1);
+      ImGui::Checkbox("Grid lines##vspy_grid", &myVSlicePyOpts.includeGrid);
+
+      ImGui::TableNextRow();
+      ImGui::TableSetColumnIndex(0);
+      ImGui::Checkbox("Title & transect metadata##vspy_title", &myVSlicePyOpts.includeMetadataTitle);
+      ImGui::TableSetColumnIndex(1);
+      ImGui::Checkbox("Use RGUI colormap##vspy_cmap", &myVSlicePyOpts.useRguiColormap);
+
+      const bool hasHighlight = vsPane &&
+        (computePaneVSliceHighlight(*vsPane).kind != VSliceHighlight::Kind::None);
+      ImGui::TableNextRow();
+      ImGui::TableSetColumnIndex(0);
+      ImGui::BeginDisabled(!hasHighlight);
+      ImGui::Checkbox("Layer / tilt overlay line##vspy_ov", &myVSlicePyOpts.includeLayerLine);
+      ImGui::EndDisabled();
+      if (!hasHighlight && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+        ImGui::SetTooltip("No active height layer or radar elevation tilt is available for the current product.");
+      }
+
+      ImGui::EndTable();
+    }
+
+    if (!myVSlicePyError.empty()) {
+      ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.35f, 1.0f), "%s", myVSlicePyError.c_str());
+    }
+
+    ImGui::Spacing();
+    if (enterPressed || ImGui::Button("Export##vspy_export", ImVec2(modalBtnW("Export"), 0.0f))) {
+      if (!vsPane) {
+        myVSlicePyError = "Source display pane is no longer open.";
+      } else if (executeVSlicePythonExport(*vsPane, myVSlicePyPathBuf, myVSlicePyError)) {
+        ImGui::CloseCurrentPopup();
+      }
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Cancel##vspy_cancel", ImVec2(modalBtnW("Cancel"), 0.0f))) {
+      ImGui::CloseCurrentPopup();
+    }
     ImGui::EndPopup();
   }
 

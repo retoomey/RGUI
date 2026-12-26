@@ -64,9 +64,9 @@ void productGridDimensions(const RgProductData& dt, size_t& numRows, size_t& num
   if (dt.kind == RgProductData::Kind::Radial && dt.radial) {
     numCols = dt.radial->numRadials;
     numRows = dt.radial->numGates;
-  } else if (dt.kind == RgProductData::Kind::LatLonGrid && dt.grid) {
-    numRows = dt.grid->numLats;
-    numCols = dt.grid->numLons;
+  } else if (const RgGridData* llg = dt.activeGrid(0)) {
+    numRows = llg->numLats;
+    numCols = llg->numLons;
   }
 }
 
@@ -93,18 +93,20 @@ bool buildRadialFrame(const RgRadialData& rs, RadialFrame& out)
 }
 
 Vec3d radialConePoint(const RadialFrame& rf, double azDeg, double rangeKm,
-                      bool flatProjection, double minLiftKm)
+                      bool flatProjection, double minLiftKm, int heightScale)
 {
   const double er = earthRadiusKm();
+  const double hs = static_cast<double>(std::clamp(heightScale, 1, 20));
   const double azRad = degToRad(azDeg);
   Vec3d dirH = rf.uy * std::cos(azRad) + rf.ux * std::sin(azRad);
   Vec3d surfDir = dirH * rf.cosE + rf.uz * rf.sinE;
   Vec3d p = rf.center + surfDir * rangeKm;
   const double len = p.norm();
-  if (flatProjection || len < er + minLiftKm) {
+  if (flatProjection) {
     p = p.unit() * (er + minLiftKm);
   } else {
-    p = p + p.unit() * 0.35;
+    const double hKm = std::max(minLiftKm, (len - er) * hs) + 0.15;
+    p = p.unit() * (er + hKm);
   }
   return p;
 }
@@ -249,12 +251,15 @@ void computeSphericalDistAz(double lat1Deg, double lon1Deg,
 bool pickProductCell(const wg_Camera& cam, double nx, double ny, double aspect,
                      const LoadedProduct& prod, bool flatProjection,
                      size_t& outRow, size_t& outCol,
-                     double& outLatDeg, double& outLonDeg)
+                     double& outLatDeg, double& outLonDeg,
+                     int heightLayerIdx, int heightScale)
 {
   if (!prod.data.isValid()) return false;
   Vec3d rayOrigin, rayDir;
   if (!cam.screenRay(nx, ny, aspect, rayOrigin, rayDir)) return false;
   const double er = earthRadiusKm();
+  const int clampedHs = std::clamp(heightScale, 1, 20);
+  const double hs = static_cast<double>(clampedHs);
 
   if (prod.data.kind == RgProductData::Kind::Radial && prod.data.radial) {
     const auto& rs = *prod.data.radial;
@@ -266,7 +271,7 @@ bool pickProductCell(const wg_Camera& cam, double nx, double ny, double aspect,
     Vec3d hitPt;
     bool gotHit = false;
 
-    if (!flatProjection) {
+    if (!flatProjection && clampedHs == 1) {
       gotHit = intersectRadialConeRay(rf, rayOrigin, rayDir, hitPt, rangeKm, azDeg);
     }
 
@@ -288,13 +293,13 @@ bool pickProductCell(const wg_Camera& cam, double nx, double ny, double aspect,
     return true;
   }
 
-  if (prod.data.kind == RgProductData::Kind::LatLonGrid && prod.data.grid) {
-    const auto& llg = *prod.data.grid;
+  if (const RgGridData* llgPtr = prod.data.activeGrid(heightLayerIdx)) {
+    const auto& llg = *llgPtr;
     const size_t rows = llg.numLats;
     const size_t cols = llg.numLons;
     if (rows == 0 || cols == 0) return false;
 
-    const double htKm = flatProjection ? 0.25 : std::max(0.25, llg.origin.heightKm + 0.25);
+    const double htKm = flatProjection ? 0.25 : std::max(0.25, llg.origin.heightKm * hs);
     double tHit = 0.0;
     if (!raySphereIntersect(rayOrigin, rayDir, er + htKm, tHit)) return false;
     Vec3d hit = rayOrigin + rayDir * tHit;
@@ -321,19 +326,22 @@ bool pickProductCell(const wg_Camera& cam, double nx, double ny, double aspect,
 
 bool computePaneCursor3D(const wg_Camera& cam, double nx, double ny, double aspect,
                          const LoadedProduct* topProd, bool flatProjection,
-                         ReadoutPoint3D& outPt)
+                         ReadoutPoint3D& outPt,
+                         int heightLayerIdx, int heightScale)
 {
   outPt = ReadoutPoint3D{};
   Vec3d rayOrigin, rayDir;
   if (!cam.screenRay(nx, ny, aspect, rayOrigin, rayDir)) return false;
   const double er = earthRadiusKm();
+  const int clampedHs = std::clamp(heightScale, 1, 20);
+  const double hs = static_cast<double>(clampedHs);
 
   if (topProd && topProd->data.isValid()) {
     if (topProd->data.kind == RgProductData::Kind::Radial && topProd->data.radial) {
       const auto& rs = *topProd->data.radial;
       RadialFrame rf;
       if (buildRadialFrame(rs, rf)) {
-        if (!flatProjection) {
+        if (!flatProjection && clampedHs == 1) {
           Vec3d hitPt;
           double rangeKm = 0.0, azDeg = 0.0;
           if (intersectRadialConeRay(rf, rayOrigin, rayDir, hitPt, rangeKm, azDeg)) {
@@ -350,21 +358,23 @@ bool computePaneCursor3D(const wg_Camera& cam, double nx, double ny, double aspe
           ecefToLatLon(hit, outPt.latDeg, outPt.lonDeg);
           outPt.heightKm = wg_DataManager::standardRefractionHeightKm(
             rs.radarLocation, outPt.latDeg, outPt.lonDeg, rs.elevationDeg);
-          outPt.ecef = latLonHeightToECEF(outPt.latDeg, outPt.lonDeg, outPt.heightKm);
+          const double ecefHt = flatProjection ? 0.25 : std::max(0.25, outPt.heightKm * hs);
+          outPt.ecef = latLonHeightToECEF(outPt.latDeg, outPt.lonDeg, ecefHt);
           outPt.valid = true;
           return true;
         }
       }
-    } else if (topProd->data.kind == RgProductData::Kind::LatLonGrid && topProd->data.grid) {
-      const auto& llg = *topProd->data.grid;
+    } else if (const RgGridData* llgPtr = topProd->data.activeGrid(heightLayerIdx)) {
+      const auto& llg = *llgPtr;
       const double gridHtKm = llg.origin.heightKm;
-      const double hitR = er + (flatProjection ? 0.25 : std::max(0.25, gridHtKm + 0.25));
+      const double dispHtKm = flatProjection ? 0.25 : std::max(0.25, gridHtKm * hs);
+      const double hitR = er + dispHtKm;
       double tHit = 0.0;
       if (raySphereIntersect(rayOrigin, rayDir, hitR, tHit)) {
         const Vec3d hit = rayOrigin + rayDir * tHit;
         ecefToLatLon(hit, outPt.latDeg, outPt.lonDeg);
         outPt.heightKm = gridHtKm;
-        outPt.ecef = latLonHeightToECEF(outPt.latDeg, outPt.lonDeg, gridHtKm);
+        outPt.ecef = latLonHeightToECEF(outPt.latDeg, outPt.lonDeg, dispHtKm);
         outPt.valid = true;
         return true;
       }
@@ -381,7 +391,8 @@ bool computePaneCursor3D(const wg_Camera& cam, double nx, double ny, double aspe
 }
 
 bool latLonToProductCell(double latDeg, double lonDeg, const LoadedProduct& prod,
-                         size_t& outRow, size_t& outCol)
+                         size_t& outRow, size_t& outCol,
+                         int heightLayerIdx)
 {
   if (!prod.data.isValid()) return false;
 
@@ -400,8 +411,8 @@ bool latLonToProductCell(double latDeg, double lonDeg, const LoadedProduct& prod
     return radialRangeAzToCell(rs, rf, azDeg, rangeKm, outRow, outCol);
   }
 
-  if (prod.data.kind == RgProductData::Kind::LatLonGrid && prod.data.grid) {
-    const auto& llg = *prod.data.grid;
+  if (const RgGridData* llgPtr = prod.data.activeGrid(heightLayerIdx)) {
+    const auto& llg = *llgPtr;
     const size_t rows = llg.numLats;
     const size_t cols = llg.numLons;
     if (rows == 0 || cols == 0) return false;
@@ -424,7 +435,8 @@ bool latLonToProductCell(double latDeg, double lonDeg, const LoadedProduct& prod
 }
 
 bool latLonToProductFracCell(double latDeg, double lonDeg, const LoadedProduct& prod,
-                             double& outRowF, double& outColF)
+                             double& outRowF, double& outColF,
+                             int heightLayerIdx)
 {
   if (!prod.data.isValid()) return false;
 
@@ -443,8 +455,8 @@ bool latLonToProductFracCell(double latDeg, double lonDeg, const LoadedProduct& 
     return radialRangeAzToFracCell(rs, rf, azDeg, rangeKm, outRowF, outColF);
   }
 
-  if (prod.data.kind == RgProductData::Kind::LatLonGrid && prod.data.grid) {
-    const auto& llg = *prod.data.grid;
+  if (const RgGridData* llgPtr = prod.data.activeGrid(heightLayerIdx)) {
+    const auto& llg = *llgPtr;
     const size_t rows = llg.numLats;
     const size_t cols = llg.numLons;
     if (rows == 0 || cols == 0) return false;
@@ -469,21 +481,25 @@ bool latLonToProductFracCell(double latDeg, double lonDeg, const LoadedProduct& 
 
 bool productCellToLatLon(const LoadedProduct& prod, size_t row, size_t col,
                          bool flatProjection, double& outLatDeg, double& outLonDeg,
-                         Vec3d* outEcef)
+                         Vec3d* outEcef,
+                         int heightLayerIdx, int heightScale)
 {
   size_t numRows = 0, numCols = 0;
   productGridDimensions(prod.data, numRows, numCols);
   if (row >= numRows || col >= numCols) return false;
   return productFracCellToLatLon(prod, static_cast<double>(row) + 0.5,
                                  static_cast<double>(col) + 0.5,
-                                 flatProjection, outLatDeg, outLonDeg, outEcef);
+                                 flatProjection, outLatDeg, outLonDeg, outEcef,
+                                 heightLayerIdx, heightScale);
 }
 
 bool productFracCellToLatLon(const LoadedProduct& prod, double rowF, double colF,
                              bool flatProjection, double& outLatDeg, double& outLonDeg,
-                             Vec3d* outEcef)
+                             Vec3d* outEcef,
+                             int heightLayerIdx, int heightScale)
 {
   if (!prod.data.isValid()) return false;
+  const double hs = static_cast<double>(std::clamp(heightScale, 1, 20));
 
   if (prod.data.kind == RgProductData::Kind::Radial && prod.data.radial) {
     const auto& rs = *prod.data.radial;
@@ -503,21 +519,21 @@ bool productFracCellToLatLon(const LoadedProduct& prod, double rowF, double colF
     double azSpacing = (col < rs.azimuthSpacings.size()) ? static_cast<double>(rs.azimuthSpacings[col]) : 1.0;
     if (azSpacing <= 0.0 || azSpacing > 10.0) azSpacing = 1.0;
     const double azDeg = static_cast<double>(rs.azimuths[col]) + colFrac * azSpacing;
-    const Vec3d p = radialConePoint(rf, azDeg, rangeKm, flatProjection, 0.55);
+    const Vec3d p = radialConePoint(rf, azDeg, rangeKm, flatProjection, 0.55, heightScale);
     ecefToLatLon(p, outLatDeg, outLonDeg);
     if (outEcef) *outEcef = p;
     return true;
   }
 
-  if (prod.data.kind == RgProductData::Kind::LatLonGrid && prod.data.grid) {
-    const auto& llg = *prod.data.grid;
+  if (const RgGridData* llgPtr = prod.data.activeGrid(heightLayerIdx)) {
+    const auto& llg = *llgPtr;
     if (llg.numLats == 0 || llg.numLons == 0) return false;
     const double clampedRowF = std::clamp(rowF, 0.0, static_cast<double>(llg.numLats));
     const double clampedColF = std::clamp(colF, 0.0, static_cast<double>(llg.numLons));
     outLatDeg = llg.origin.latDeg - clampedRowF * llg.latSpacingDeg;
     outLonDeg = llg.origin.lonDeg + clampedColF * llg.lonSpacingDeg;
     if (outEcef) {
-      const double htKm = flatProjection ? 0.55 : std::max(0.55, llg.origin.heightKm + 0.55);
+      const double htKm = flatProjection ? 0.55 : (std::max(0.25, llg.origin.heightKm * hs) + 0.15);
       *outEcef = latLonHeightToECEF(outLatDeg, outLonDeg, htKm);
     }
     return true;
@@ -527,8 +543,10 @@ bool productFracCellToLatLon(const LoadedProduct& prod, double rowF, double colF
 }
 
 Vec3d productSurfaceECEFAtLatLon(const LoadedProduct* prod, double latDeg, double lonDeg,
-                                 bool flatProjection)
+                                 bool flatProjection,
+                                 int heightLayerIdx, int heightScale)
 {
+  const double hs = static_cast<double>(std::clamp(heightScale, 1, 20));
   if (prod && prod->data.isValid()) {
     if (prod->data.kind == RgProductData::Kind::Radial && prod->data.radial) {
       const auto& rs = *prod->data.radial;
@@ -544,12 +562,12 @@ Vec3d productSurfaceECEFAtLatLon(const LoadedProduct* prod, double latDeg, doubl
             Vec3d rel = pt - rf.center;
             Vec3d horiz = rel - rf.uz * rel.dot(rf.uz);
             const double azDeg = radToDeg(std::atan2(horiz.dot(rf.ux), horiz.dot(rf.uy)));
-            return radialConePoint(rf, azDeg, rangeKm, flatProjection, 0.55);
+            return radialConePoint(rf, azDeg, rangeKm, flatProjection, 0.55, heightScale);
           }
         }
       }
-    } else if (prod->data.kind == RgProductData::Kind::LatLonGrid && prod->data.grid) {
-      const double htKm = flatProjection ? 0.55 : std::max(0.55, prod->data.grid->origin.heightKm + 0.55);
+    } else if (const RgGridData* llgPtr = prod->data.activeGrid(heightLayerIdx)) {
+      const double htKm = flatProjection ? 0.55 : (std::max(0.25, llgPtr->origin.heightKm * hs) + 0.15);
       return latLonHeightToECEF(latDeg, lonDeg, htKm);
     }
   }
@@ -559,11 +577,13 @@ Vec3d productSurfaceECEFAtLatLon(const LoadedProduct* prod, double latDeg, doubl
 void buildTableBoundingBox3D(const LoadedProduct& prod, bool flatProjection,
                              size_t firstRow, size_t lastRowPlus1,
                              size_t firstCol, size_t lastColPlus1,
-                             std::vector<Vec3d>& outLoop)
+                             std::vector<Vec3d>& outLoop,
+                             int heightLayerIdx, int heightScale)
 {
   outLoop.clear();
   if (!prod.data.isValid()) return;
   if (lastRowPlus1 <= firstRow || lastColPlus1 <= firstCol) return;
+  const double hs = static_cast<double>(std::clamp(heightScale, 1, 20));
 
   if (prod.data.kind == RgProductData::Kind::Radial && prod.data.radial) {
     const auto& rs = *prod.data.radial;
@@ -592,31 +612,31 @@ void buildTableBoundingBox3D(const LoadedProduct& prod, bool flatProjection,
     const size_t radialSteps = std::clamp<size_t>(r1 - r0, 2, 16);
 
     for (size_t c = c0; c < c1; ++c) {
-      outLoop.push_back(radialConePoint(rf, rs.azimuths[c], farRangeKm, flatProjection, kLiftKm));
+      outLoop.push_back(radialConePoint(rf, rs.azimuths[c], farRangeKm, flatProjection, kLiftKm, heightScale));
     }
-    outLoop.push_back(radialConePoint(rf, azRight, farRangeKm, flatProjection, kLiftKm));
+    outLoop.push_back(radialConePoint(rf, azRight, farRangeKm, flatProjection, kLiftKm, heightScale));
 
     for (size_t s = 1; s < radialSteps; ++s) {
       double t = static_cast<double>(s) / static_cast<double>(radialSteps);
       double rng = farRangeKm + (nearRangeKm - farRangeKm) * t;
-      outLoop.push_back(radialConePoint(rf, azRight, rng, flatProjection, kLiftKm));
+      outLoop.push_back(radialConePoint(rf, azRight, rng, flatProjection, kLiftKm, heightScale));
     }
 
-    outLoop.push_back(radialConePoint(rf, azRight, nearRangeKm, flatProjection, kLiftKm));
+    outLoop.push_back(radialConePoint(rf, azRight, nearRangeKm, flatProjection, kLiftKm, heightScale));
     for (size_t c = c1; c > c0; --c) {
-      outLoop.push_back(radialConePoint(rf, rs.azimuths[c - 1], nearRangeKm, flatProjection, kLiftKm));
+      outLoop.push_back(radialConePoint(rf, rs.azimuths[c - 1], nearRangeKm, flatProjection, kLiftKm, heightScale));
     }
 
     for (size_t s = 1; s < radialSteps; ++s) {
       double t = static_cast<double>(s) / static_cast<double>(radialSteps);
       double rng = nearRangeKm + (farRangeKm - nearRangeKm) * t;
-      outLoop.push_back(radialConePoint(rf, azLeft, rng, flatProjection, kLiftKm));
+      outLoop.push_back(radialConePoint(rf, azLeft, rng, flatProjection, kLiftKm, heightScale));
     }
     return;
   }
 
-  if (prod.data.kind == RgProductData::Kind::LatLonGrid && prod.data.grid) {
-    const auto& llg = *prod.data.grid;
+  if (const RgGridData* llgPtr = prod.data.activeGrid(heightLayerIdx)) {
+    const auto& llg = *llgPtr;
     const size_t rows = llg.numLats;
     const size_t cols = llg.numLons;
     if (rows == 0 || cols == 0) return;
@@ -630,7 +650,7 @@ void buildTableBoundingBox3D(const LoadedProduct& prod, bool flatProjection,
     const double lonNW = llg.origin.lonDeg;
     const double dLat = llg.latSpacingDeg;
     const double dLon = llg.lonSpacingDeg;
-    const double htKm = flatProjection ? 0.55 : std::max(0.55, llg.origin.heightKm + 0.55);
+    const double htKm = flatProjection ? 0.55 : (std::max(0.25, llg.origin.heightKm * hs) + 0.15);
 
     const double latTop = latNW - static_cast<double>(r0) * dLat;
     const double latBot = latNW - static_cast<double>(r1) * dLat;

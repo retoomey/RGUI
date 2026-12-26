@@ -295,6 +295,26 @@ bool isVelocityProductName(const std::string& productName)
          (low.find("srm_") == 0) || (low.find("vel") == 0);
 }
 
+bool evaluateRadialTiltHeightKm(const RgLLH& radarLoc, double elevationDeg,
+                                double minRangeKm, double maxRangeKm,
+                                double latDeg, double lonDeg,
+                                double& outHeightKm)
+{
+  const double er = earthRadiusKm();
+  const Vec3d rOrig = latLonHeightToECEF(radarLoc.latDeg, radarLoc.lonDeg, radarLoc.heightKm);
+  const double R0 = rOrig.norm();
+  const Vec3d uz = rOrig.unit();
+  const Vec3d uP = latLonHeightToECEF(latDeg, lonDeg, 0.0).unit();
+  const double gamma = std::acos(std::clamp(uP.dot(uz), -1.0, 1.0));
+  const double elevRad = degToRad(elevationDeg);
+  const double denom = std::cos(gamma + elevRad);
+  if (denom <= 1e-6) return false;
+  const double rangeKm = R0 * std::sin(gamma) / denom;
+  if (rangeKm < minRangeKm || rangeKm > maxRangeKm) return false;
+  outHeightKm = R0 * std::cos(elevRad) / denom - er;
+  return std::isfinite(outHeightKm);
+}
+
 // ---------------------------------------------------------------------------
 // LoadedVolume
 // ---------------------------------------------------------------------------
@@ -509,6 +529,60 @@ void wg_VolumeCache::onVolumeLoaded(RequestId reqId, bool ok, bool unchanged, Rg
 
   myLru.push_front(lv);
   myMap[meta.reqSig] = myLru.begin();
+}
+
+std::shared_ptr<const LoadedVolume> wg_VolumeCache::getOrCreateFromHeightGrid(
+  const LoadedProduct& prod, const std::string& reqSig)
+{
+  if (reqSig.empty() || prod.data.kind != RgProductData::Kind::LatLonHeightGrid ||
+      !prod.data.heightGrid || prod.data.heightGrid->layers.empty()) {
+    return nullptr;
+  }
+
+  auto it = myMap.find(reqSig);
+  if (it != myMap.end()) {
+    myLru.splice(myLru.begin(), myLru, it->second);
+    return *it->second;
+  }
+
+  const auto& hg = *prod.data.heightGrid;
+  auto lvg = std::make_shared<LatLonHeightVolume>(hg.layers);
+  if (lvg->empty()) {
+    return nullptr;
+  }
+
+  auto lv = std::make_shared<LoadedVolume>();
+  lv->cacheKey = reqSig;
+  lv->volumeKey = reqSig;
+  lv->sourceName = prod.sourceName;
+  lv->productName = prod.productName;
+  lv->volume = std::move(lvg);
+  lv->colorMap = prod.colorMap;
+  lv->colorMapUnitConv = prod.colorMapUnitConv;
+  lv->colorMapName = prod.colorMapName;
+  lv->rawUnit = prod.data.rawUnits;
+  lv->units = (prod.colorMap && !prod.colorMap->unit.empty()) ? prod.colorMap->unit : prod.units;
+
+  const auto& g0 = *hg.layers.front();
+  lv->radarLat = g0.origin.latDeg - 0.5 * static_cast<double>(g0.numLats) * g0.latSpacingDeg;
+  lv->radarLon = g0.origin.lonDeg + 0.5 * static_cast<double>(g0.numLons) * g0.lonSpacingDeg;
+  lv->radarHeightKm = 0.0;
+  lv->hasRadarLoc = true;
+  lv->maxHeightKm = std::max(1.0, lv->volume->maxVolumeKmHeight());
+
+  const std::string tStr = wg_DataManager::formatTimeFile(prod.time);
+  lv->debugRecordLines.reserve(hg.layers.size());
+  for (size_t k = 0; k < hg.layers.size(); ++k) {
+    lv->debugRecordLines.push_back(prod.productName + " " + hg.formatLayerLabel(static_cast<int>(k), false) + " " + tStr);
+  }
+
+  while (myLru.size() >= myCapacity && !myLru.empty()) {
+    myMap.erase(myLru.back()->cacheKey);
+    myLru.pop_back();
+  }
+  myLru.push_front(lv);
+  myMap[reqSig] = myLru.begin();
+  return lv;
 }
 
 void wg_VolumeCache::clearForSource(IDataBackend& backend, const std::string& sourceName)
@@ -781,7 +855,7 @@ bool SliceProbe::vsliceLocationToPercent(double lat, double lon, double heightKm
 
 bool SliceProbe::intersectRayWithVSlicePlane(const Vec3d& rayOrigin, const Vec3d& rayDir,
                                              double& outLat, double& outLon, double& outHeightKm,
-                                             Vec3d& outEcef) const
+                                             Vec3d& outEcef, int heightScale) const
 {
   if (mode != VSliceMode::LineFinished || vsliceWidthKm() < 0.05) return false;
   const Vec3d sp = latLonHeightToECEF(startLat, startLon, 0.0);
@@ -798,7 +872,9 @@ bool SliceProbe::intersectRayWithVSlicePlane(const Vec3d& rayOrigin, const Vec3d
   const Vec3d hit = rayOrigin + rayDir * t;
   const double er = earthRadiusKm();
   const double r = hit.norm();
-  const double ht = r - er;
+  const double hs = static_cast<double>(std::clamp(heightScale, 1, 20));
+  const double scaledHt = r - er;
+  const double ht = scaledHt / hs;
   if (ht < 0.0 || ht > vsliceHeightKm) return false;
 
   double lat = 0.0, lon = 0.0;
@@ -1141,15 +1217,21 @@ void PaneSliceState::stepRefinement(const SliceProbe& probe, double dtSec, doubl
   }
 }
 
-void PaneSliceState::rebuildMeshIfNeeded(const SliceProbe& probe, bool isCAPPI, bool flatMode)
+void PaneSliceState::rebuildMeshIfNeeded(const SliceProbe& probe, bool isCAPPI, bool flatMode,
+                                         int heightScale, const VSliceHighlight& highlight)
 {
   SliceBuffer& buf = isCAPPI ? cappiBuf : vsliceBuf;
-  if (!buf.meshDirty && buf.flatMeshMode == flatMode) return;
+  const int clampedHs = std::clamp(heightScale, 1, 20);
+  const double hs = static_cast<double>(clampedHs);
+  const bool highlightChanged = (!isCAPPI && !buf.meshHighlight.approxEqual(highlight));
+  if (!buf.meshDirty && buf.flatMeshMode == flatMode &&
+      buf.meshHeightScale == clampedHs && !highlightChanged) return;
 
   buf.mesh.posUvVerts.clear();
   buf.mesh.indices.clear();
   buf.mesh.borderLineVerts.clear();
   buf.mesh.groundBorderLineVerts.clear();
+  buf.mesh.highlightLineVerts.clear();
 
   if (!isCAPPI) {
     if ((probe.mode == VSliceMode::LineFinished || probe.draggingNewLine) && probe.vsliceWidthKm() >= 0.05) {
@@ -1168,7 +1250,7 @@ void PaneSliceState::rebuildMeshIfNeeded(const SliceProbe& probe, bool isCAPPI, 
           double lat = probe.startLat + dLat * u;
           double lon = probe.startLon + dLon * u;
           clampLatLon(lat, lon);
-          const Vec3d p = latLonHeightToECEF(lat, lon, std::max(0.25, hKm));
+          const Vec3d p = latLonHeightToECEF(lat, lon, std::max(0.25, hKm * hs));
           buf.mesh.posUvVerts.push_back(static_cast<float>(p.x));
           buf.mesh.posUvVerts.push_back(static_cast<float>(p.y));
           buf.mesh.posUvVerts.push_back(static_cast<float>(p.z));
@@ -1189,15 +1271,16 @@ void PaneSliceState::rebuildMeshIfNeeded(const SliceProbe& probe, bool isCAPPI, 
         }
       }
 
-      auto emitLineSeg = [&](const Vec3d& a, const Vec3d& b) {
-        buf.mesh.borderLineVerts.push_back(static_cast<float>(a.x));
-        buf.mesh.borderLineVerts.push_back(static_cast<float>(a.y));
-        buf.mesh.borderLineVerts.push_back(static_cast<float>(a.z));
-        buf.mesh.borderLineVerts.push_back(static_cast<float>(b.x));
-        buf.mesh.borderLineVerts.push_back(static_cast<float>(b.y));
-        buf.mesh.borderLineVerts.push_back(static_cast<float>(b.z));
+      auto emitLineSegTo = [](std::vector<float>& dst, const Vec3d& a, const Vec3d& b) {
+        dst.push_back(static_cast<float>(a.x));
+        dst.push_back(static_cast<float>(a.y));
+        dst.push_back(static_cast<float>(a.z));
+        dst.push_back(static_cast<float>(b.x));
+        dst.push_back(static_cast<float>(b.y));
+        dst.push_back(static_cast<float>(b.z));
       };
 
+      const double topKm = std::max(0.35, probe.vsliceHeightKm * hs);
       for (int ix = 0; ix < kSegsX; ++ix) {
         const double u0 = static_cast<double>(ix) / kSegsX;
         const double u1 = static_cast<double>(ix + 1) / kSegsX;
@@ -1205,20 +1288,80 @@ void PaneSliceState::rebuildMeshIfNeeded(const SliceProbe& probe, bool isCAPPI, 
         double lat1 = probe.startLat + dLat * u1, lon1 = probe.startLon + dLon * u1;
         clampLatLon(lat0, lon0);
         clampLatLon(lat1, lon1);
-        emitLineSeg(latLonHeightToECEF(lat0, lon0, probe.vsliceHeightKm),
-                    latLonHeightToECEF(lat1, lon1, probe.vsliceHeightKm));
-        emitLineSeg(latLonHeightToECEF(lat0, lon0, 0.35),
-                    latLonHeightToECEF(lat1, lon1, 0.35));
+        emitLineSegTo(buf.mesh.borderLineVerts,
+                      latLonHeightToECEF(lat0, lon0, topKm),
+                      latLonHeightToECEF(lat1, lon1, topKm));
+        emitLineSegTo(buf.mesh.borderLineVerts,
+                      latLonHeightToECEF(lat0, lon0, 0.35),
+                      latLonHeightToECEF(lat1, lon1, 0.35));
       }
-      emitLineSeg(latLonHeightToECEF(probe.startLat, probe.startLon, 0.35),
-                  latLonHeightToECEF(probe.startLat, probe.startLon, probe.vsliceHeightKm));
-      emitLineSeg(latLonHeightToECEF(probe.endLat, probe.endLon, 0.35),
-                  latLonHeightToECEF(probe.endLat, probe.endLon, probe.vsliceHeightKm));
+      emitLineSegTo(buf.mesh.borderLineVerts,
+                    latLonHeightToECEF(probe.startLat, probe.startLon, 0.35),
+                    latLonHeightToECEF(probe.startLat, probe.startLon, topKm));
+      emitLineSegTo(buf.mesh.borderLineVerts,
+                    latLonHeightToECEF(probe.endLat, probe.endLon, 0.35),
+                    latLonHeightToECEF(probe.endLat, probe.endLon, topKm));
+
+      if (highlight.kind == VSliceHighlight::Kind::ConstantHeight &&
+          highlight.heightKm >= 0.0 && highlight.heightKm <= probe.vsliceHeightKm + 1e-4) {
+        const double hiKm = std::max(0.25, std::min(highlight.heightKm, probe.vsliceHeightKm) * hs);
+        for (int ix = 0; ix < kSegsX; ++ix) {
+          const double u0 = static_cast<double>(ix) / kSegsX;
+          const double u1 = static_cast<double>(ix + 1) / kSegsX;
+          double lat0 = probe.startLat + dLat * u0, lon0 = probe.startLon + dLon * u0;
+          double lat1 = probe.startLat + dLat * u1, lon1 = probe.startLon + dLon * u1;
+          clampLatLon(lat0, lon0);
+          clampLatLon(lat1, lon1);
+          emitLineSegTo(buf.mesh.highlightLineVerts,
+                        latLonHeightToECEF(lat0, lon0, hiKm),
+                        latLonHeightToECEF(lat1, lon1, hiKm));
+        }
+      } else if (highlight.kind == VSliceHighlight::Kind::RadialTilt && probe.vsliceHeightKm > 1e-6) {
+        constexpr int kCurveSegs = 96;
+        bool valid[kCurveSegs + 1];
+        double rawH[kCurveSegs + 1];
+        for (int ix = 0; ix <= kCurveSegs; ++ix) {
+          const double u = static_cast<double>(ix) / static_cast<double>(kCurveSegs);
+          double lat = probe.startLat + dLat * u;
+          double lon = probe.startLon + dLon * u;
+          clampLatLon(lat, lon);
+          valid[ix] = evaluateRadialTiltHeightKm(highlight.radarLoc, highlight.elevationDeg,
+                                                 highlight.minRangeKm, highlight.maxRangeKm,
+                                                 lat, lon, rawH[ix]);
+        }
+        const double maxH = probe.vsliceHeightKm;
+        for (int ix = 0; ix < kCurveSegs; ++ix) {
+          if (!valid[ix] || !valid[ix + 1]) continue;
+          double u0 = static_cast<double>(ix) / static_cast<double>(kCurveSegs);
+          double u1 = static_cast<double>(ix + 1) / static_cast<double>(kCurveSegs);
+          double h0 = rawH[ix];
+          double h1 = rawH[ix + 1];
+          if ((h0 < 0.0 && h1 < 0.0) || (h0 > maxH && h1 > maxH)) continue;
+          const double dh = h1 - h0;
+          if (std::abs(dh) > 1e-12) {
+            if (h0 < 0.0) { const double t = (0.0 - h0) / dh; u0 += t * (u1 - u0); h0 = 0.0; }
+            else if (h0 > maxH) { const double t = (maxH - h0) / dh; u0 += t * (u1 - u0); h0 = maxH; }
+            const double dh2 = h1 - h0;
+            if (std::abs(dh2) > 1e-12) {
+              if (h1 < 0.0) { const double t = (0.0 - h0) / dh2; u1 = u0 + t * (u1 - u0); h1 = 0.0; }
+              else if (h1 > maxH) { const double t = (maxH - h0) / dh2; u1 = u0 + t * (u1 - u0); h1 = maxH; }
+            }
+          }
+          if (h0 < -1e-6 || h0 > maxH + 1e-6 || h1 < -1e-6 || h1 > maxH + 1e-6) continue;
+          double latA = probe.startLat + dLat * u0, lonA = probe.startLon + dLon * u0;
+          double latB = probe.startLat + dLat * u1, lonB = probe.startLon + dLon * u1;
+          clampLatLon(latA, lonA);
+          clampLatLon(latB, lonB);
+          emitLineSegTo(buf.mesh.highlightLineVerts,
+                        latLonHeightToECEF(latA, lonA, std::max(0.25, h0 * hs)),
+                        latLonHeightToECEF(latB, lonB, std::max(0.25, h1 * hs)));
+        }
+      }
     }
   } else {
     if (cappiBoxValid) {
       constexpr int kSegs = 40;
-      const double htKm = flatMode ? 0.35 : std::max(0.35, probe.cappiHeightKm);
+      const double htKm = flatMode ? 0.35 : std::max(0.35, probe.cappiHeightKm * hs);
       buf.mesh.posUvVerts.reserve(static_cast<size_t>((kSegs + 1) * (kSegs + 1)) * 5);
       buf.mesh.indices.reserve(static_cast<size_t>(kSegs * kSegs) * 6);
 
@@ -1281,6 +1424,8 @@ void PaneSliceState::rebuildMeshIfNeeded(const SliceProbe& probe, bool isCAPPI, 
   }
 
   buf.flatMeshMode = flatMode;
+  buf.meshHeightScale = clampedHs;
+  buf.meshHighlight = highlight;
   buf.meshDirty = false;
   ++buf.meshGen;
 }

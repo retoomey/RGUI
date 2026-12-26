@@ -540,7 +540,8 @@ void wg_DataManager::setCacheCapacity(size_t cap)
 }
 
 bool wg_DataManager::sampleValue(const RgProductData& dt, double latDeg, double lonDeg,
-                                 float& outVal, std::string& outFormatted) const
+                                 float& outVal, std::string& outFormatted,
+                                 int heightLayerIdx) const
 {
   outVal = static_cast<float>(RgConstants::MissingData);
   outFormatted.clear();
@@ -582,8 +583,8 @@ bool wg_DataManager::sampleValue(const RgProductData& dt, double latDeg, double 
     }
     if (bestRad < 0 || static_cast<size_t>(bestRad) >= rs.numRadials) return false;
     outVal = rs.valueAt(static_cast<size_t>(bestRad), static_cast<size_t>(gateIdx));
-  } else if (dt.kind == RgProductData::Kind::LatLonGrid && dt.grid) {
-    outVal = static_cast<float>(dt.grid->sampleLatLon(latDeg, lonDeg));
+  } else if (const RgGridData* llg = dt.activeGrid(heightLayerIdx)) {
+    outVal = static_cast<float>(llg->sampleLatLon(latDeg, lonDeg));
   } else {
     return false;
   }
@@ -620,7 +621,8 @@ double wg_DataManager::standardRefractionHeightKm(const RgLLH& radarLoc,
 
 bool wg_DataManager::sampleReadout(const LoadedProduct& prod,
                                    double latDeg, double lonDeg, double heightKm,
-                                   ProductReadoutSample& out) const
+                                   ProductReadoutSample& out,
+                                   int heightLayerIdx) const
 {
   out = ProductReadoutSample{};
   out.shortProductName = getShortName(prod.productName);
@@ -661,9 +663,9 @@ bool wg_DataManager::sampleReadout(const LoadedProduct& prod,
     if (rs.sampleAzRange(azDeg, rangeKm, sampled, radNo, gateNo)) {
       rawVal = sampled;
     }
-  } else if (prod.data.kind == RgProductData::Kind::LatLonGrid && prod.data.grid) {
+  } else if (const RgGridData* llgPtr = prod.data.activeGrid(heightLayerIdx)) {
     supported = true;
-    const auto& llg = *prod.data.grid;
+    const auto& llg = *llgPtr;
     rawVal = llg.sampleLatLon(latDeg, lonDeg);
     const double gridHt = llg.origin.heightKm;
     out.hasMslHeight = true;

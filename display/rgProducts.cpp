@@ -202,6 +202,16 @@ void wg_App::setLayerRecord(ProductLayer& layer, const RecordEntry& target)
   if (layer.hasRecord) {
     if (const LoadedProduct* lp = myData.requestProduct(layer.sourceName, layer.currentRecord)) {
       layer.expiryInterval = lp->expiryInterval;
+      if (lp->data.kind == RgProductData::Kind::LatLonHeightGrid && lp->data.heightGrid) {
+        if (layer.hasTargetHeightKm) {
+          layer.heightLayerIdx = lp->data.heightGrid->nearestLayerForHeightKm(layer.targetHeightKm);
+        } else {
+          const size_t k = lp->data.heightGrid->clampLayer(layer.heightLayerIdx);
+          layer.heightLayerIdx = static_cast<int>(k);
+          layer.targetHeightKm = lp->data.heightGrid->heightsKm[k];
+          layer.hasTargetHeightKm = true;
+        }
+      }
     }
   }
 }
@@ -342,6 +352,31 @@ void wg_App::stepSelectedLayerSubtype(DisplayPane& pane, int dir)
 {
   if (pane.selectedProductIdx < 0 || pane.selectedProductIdx >= static_cast<int>(pane.products.size())) return;
   auto& layer = pane.products[pane.selectedProductIdx];
+
+  if (layer.hasRecord) {
+    if (const LoadedProduct* lp = myData.getCachedProduct(layer.sourceName, layer.currentRecord)) {
+      if (lp->data.kind == RgProductData::Kind::LatLonHeightGrid && lp->data.heightGrid &&
+          !lp->data.heightGrid->layers.empty()) {
+        const auto& hg = *lp->data.heightGrid;
+        const int n = static_cast<int>(hg.layers.size());
+        const int cur = static_cast<int>(hg.clampLayer(layer.heightLayerIdx));
+        const int stride = std::max(1, layer.heightLayerStride);
+        if (dir > 0) {
+          if (cur + 1 < n) {
+            setLayerHeightIndex(pane, pane.selectedProductIdx, std::min(n - 1, cur + stride), true);
+          }
+        } else if (dir == -1) {
+          if (cur > 0) {
+            setLayerHeightIndex(pane, pane.selectedProductIdx, std::max(0, cur - stride), true);
+          }
+        } else if (dir < -1) {
+          setLayerHeightIndex(pane, pane.selectedProductIdx, 0, true);
+        }
+        return;
+      }
+    }
+  }
+
   NavInfo nav = myData.computeNavInfo(layer.sourceName, layer.productName, layer.subtype, layer.currentTime);
   if (dir > 0 && nav.nextSubtype.valid) {
     gotoRecord(pane, pane.selectedProductIdx, nav.nextSubtype.entry, NavKind::SubUp);
@@ -386,12 +421,11 @@ void wg_App::centerCameraOnProduct(DisplayPane& pane, ProductLayer& layer)
   if (lp->data.kind == RgProductData::Kind::Radial && lp->data.radial) {
     const auto& loc = lp->data.radial->radarLocation;
     pane.camera.goToLocation(loc.lonDeg, loc.latDeg, 500.0, 0.0, 0.0);
-  } else if (lp->data.kind == RgProductData::Kind::LatLonGrid && lp->data.grid) {
-    const auto& llg = *lp->data.grid;
-    const double latNW = llg.origin.latDeg;
-    const double lonNW = llg.origin.lonDeg;
-    const double latSpan = static_cast<double>(llg.numLats) * llg.latSpacingDeg;
-    const double lonSpan = static_cast<double>(llg.numLons) * llg.lonSpacingDeg;
+  } else if (const RgGridData* llg = lp->data.activeGrid(layer.heightLayerIdx)) {
+    const double latNW = llg->origin.latDeg;
+    const double lonNW = llg->origin.lonDeg;
+    const double latSpan = static_cast<double>(llg->numLats) * llg->latSpacingDeg;
+    const double lonSpan = static_cast<double>(llg->numLons) * llg->lonSpacingDeg;
     const double latC = latNW - 0.5 * latSpan;
     const double lonC = lonNW + 0.5 * lonSpan;
     const double spanKm = std::max(latSpan * 111.2, lonSpan * 111.2 * std::max(0.2, std::cos(degToRad(latC))));
@@ -511,8 +545,9 @@ const LoadedProduct* wg_App::resolvePaneLegendProduct(const DisplayPane& pane)
   return lp;
 }
 
-const LoadedProduct* wg_App::resolvePaneLatLonGridProduct(const DisplayPane& pane)
+const LoadedProduct* wg_App::resolvePaneLatLonGridProduct(const DisplayPane& pane, int* outHeightLayerIdx)
 {
+  if (outHeightLayerIdx) *outHeightLayerIdx = 0;
   if (!pane.showLatLonGrid) return nullptr;
   if (pane.selectedProductIdx < 0 ||
       pane.selectedProductIdx >= static_cast<int>(pane.products.size())) {
@@ -523,9 +558,73 @@ const LoadedProduct* wg_App::resolvePaneLatLonGridProduct(const DisplayPane& pan
   const ProductLayer& pl = pane.products[idx];
   if (!pl.hasRecord) return nullptr;
   const LoadedProduct* lp = myData.requestProduct(pl.sourceName, pl.currentRecord);
-  if (!lp || lp->data.kind != RgProductData::Kind::LatLonGrid || !lp->data.grid) return nullptr;
-  if (lp->data.grid->numLats == 0 || lp->data.grid->numLons == 0) return nullptr;
+  if (!lp) return nullptr;
+  const RgGridData* g = lp->data.activeGrid(pl.heightLayerIdx);
+  if (!g || g->numLats == 0 || g->numLons == 0) return nullptr;
+  if (outHeightLayerIdx) *outHeightLayerIdx = pl.heightLayerIdx;
   return lp;
+}
+
+void wg_App::setLayerHeightIndex(DisplayPane& pane, int layerIdx, int newHeightIdx, bool propagateToGroup)
+{
+  if (layerIdx < 0 || layerIdx >= static_cast<int>(pane.products.size())) return;
+  auto& target = pane.products[layerIdx];
+  if (!target.hasRecord) return;
+  const LoadedProduct* lp = myData.requestProduct(target.sourceName, target.currentRecord);
+  if (!lp || lp->data.kind != RgProductData::Kind::LatLonHeightGrid || !lp->data.heightGrid ||
+      lp->data.heightGrid->layers.empty()) {
+    return;
+  }
+  const auto& hg = *lp->data.heightGrid;
+  const size_t clamped = hg.clampLayer(newHeightIdx);
+  const double targetKm = static_cast<double>(hg.heightsKm[clamped]);
+  target.heightLayerIdx = static_cast<int>(clamped);
+  target.targetHeightKm = targetKm;
+  target.hasTargetHeightKm = true;
+
+  const std::string srcName = target.sourceName;
+  for (size_t i = 0; i < pane.products.size(); ++i) {
+    if (static_cast<int>(i) == layerIdx) continue;
+    auto& other = pane.products[i];
+    if (other.sourceName != srcName || !other.hasRecord) continue;
+    if (const LoadedProduct* olp = myData.getCachedProduct(other.sourceName, other.currentRecord)) {
+      if (olp->data.kind == RgProductData::Kind::LatLonHeightGrid && olp->data.heightGrid) {
+        const int matched = olp->data.heightGrid->nearestLayerForHeightKm(targetKm);
+        other.heightLayerIdx = matched;
+        other.targetHeightKm = targetKm;
+        other.hasTargetHeightKm = true;
+      }
+    }
+  }
+
+  if (propagateToGroup && pane.syncGroup >= 0) {
+    syncGroupHeightLayer(pane, targetKm, srcName);
+  }
+}
+
+void wg_App::syncGroupHeightLayer(const DisplayPane& sourcePane, double heightKm, const std::string& sourceName)
+{
+  if (sourcePane.syncGroup < 0 || sourcePane.syncGroup >= kNumSyncGroups) return;
+  const SyncGroupPrefs& sg = mySyncGroups[sourcePane.syncGroup];
+  if (!sg.syncSubtype && !sg.syncSources) return;
+
+  const std::string filterSource = sg.syncSources ? std::string() : sourceName;
+  for (auto& p : myPanes) {
+    if (p.id == sourcePane.id || p.syncGroup != sourcePane.syncGroup) continue;
+    for (auto& pl : p.products) {
+      if (!filterSource.empty() && pl.sourceName != filterSource) continue;
+      if (!pl.hasRecord) continue;
+      const LoadedProduct* lp = myData.getCachedProduct(pl.sourceName, pl.currentRecord);
+      if (lp && lp->data.kind == RgProductData::Kind::LatLonHeightGrid && lp->data.heightGrid) {
+        pl.heightLayerIdx = lp->data.heightGrid->nearestLayerForHeightKm(heightKm);
+        pl.targetHeightKm = heightKm;
+        pl.hasTargetHeightKm = true;
+      } else if (!lp) {
+        pl.targetHeightKm = heightKm;
+        pl.hasTargetHeightKm = true;
+      }
+    }
+  }
 }
 
 SliceSupportStatus wg_App::evaluateProductSliceSupport(const ProductLayer& layer, std::string& outDetail) const
@@ -553,6 +652,15 @@ SliceSupportStatus wg_App::evaluateProductSliceSupport(const ProductLayer& layer
   if (lp->data.kind == RgProductData::Kind::Radial) {
     outDetail.clear();
     return SliceSupportStatus::Supported;
+  }
+
+  if (lp->data.kind == RgProductData::Kind::LatLonHeightGrid) {
+    if (lp->data.heightGrid && lp->data.heightGrid->layers.size() > 1) {
+      outDetail.clear();
+      return SliceSupportStatus::Supported;
+    }
+    outDetail = "Vertical Slice unavailable for single-layer grid " + myData.getShortName(layer.productName);
+    return SliceSupportStatus::Unsupported;
   }
 
   if (lp->data.kind == RgProductData::Kind::LatLonGrid) {
@@ -644,7 +752,16 @@ void wg_App::updatePaneSliceVolumeAndBuffers(DisplayPane& pane, double dtSec)
 
   bool loading = false;
   bool failed = false;
-  auto vol = myVolumeCache.requestVolume(myBackend, req, reqSig, loading, failed);
+  std::shared_ptr<const LoadedVolume> vol;
+  if (const LoadedProduct* targetLp = myData.getCachedProduct(target->sourceName, target->currentRecord)) {
+    if (targetLp->data.kind == RgProductData::Kind::LatLonHeightGrid && targetLp->data.heightGrid) {
+      vol = myVolumeCache.getOrCreateFromHeightGrid(*targetLp, reqSig);
+      failed = (vol == nullptr);
+    }
+  }
+  if (!vol && !failed) {
+    vol = myVolumeCache.requestVolume(myBackend, req, reqSig, loading, failed);
+  }
   ps.volumeLoading = loading;
 
   if (failed) {
@@ -690,9 +807,14 @@ void wg_App::updatePaneSliceVolumeAndBuffers(DisplayPane& pane, double dtSec)
   }
   ps.lastOptionsGen = probe.optionsGen;
 
+  VSliceHighlight highlight;
+  if (ps.showLayerOverlay) {
+    highlight = computePaneVSliceHighlight(pane);
+  }
+  const int hs = std::clamp(myDisplayPrefs.heightScale, 1, 20);
   ps.stepRefinement(probe, dtSec, 12.0);
-  ps.rebuildMeshIfNeeded(probe, false, pane.flatProjection);
-  ps.rebuildMeshIfNeeded(probe, true, pane.flatProjection);
+  ps.rebuildMeshIfNeeded(probe, false, pane.flatProjection, hs, highlight);
+  ps.rebuildMeshIfNeeded(probe, true, pane.flatProjection, hs);
   myRenderer.syncSliceGPU(ps.vsliceGpu, ps.vsliceBuf.texW, ps.vsliceBuf.texH,
                           ps.vsliceBuf.rgba, ps.vsliceBuf.texGen,
                           ps.vsliceBuf.mesh, ps.vsliceBuf.meshGen);

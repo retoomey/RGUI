@@ -85,6 +85,15 @@ bool RgMockWebPlatform::saveSnapshotRGBA(const std::string& path, int w, int h,
   return true;
 }
 
+bool RgMockWebPlatform::saveTextFile(const std::string& path,
+                                     const std::string& content,
+                                     const std::string& /*mimeType*/)
+{
+  std::cout << "[rgui-web] saveTextFile stub (" << content.size()
+            << " bytes -> " << path << ")\n";
+  return true;
+}
+
 std::string RgMockWebPlatform::resolveNextSnapshotPath(const std::string& /*directory*/,
                                                        const std::string& /*filenamePattern*/,
                                                        const std::string& /*winToken*/,

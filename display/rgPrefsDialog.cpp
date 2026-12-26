@@ -984,6 +984,7 @@ void wg_PrefsDialog::drawActivePage(PrefsDialogContext& ctx, bool filterMatchesL
         drawSectionHeader("Legacy 3D, RadialSet & Disk Cache");
         ImGui::SetNextItemWidth(150.0f * uiScale);
         inputIntClamped("3D Vertical Height Scale", ctx.display.heightScale, 1, 20);
+        ImGui::SetItemTooltip("Vertical exaggeration factor for 3D layers, VSlice curtains, CAPPI planes, and radar beams (1 = true scale).");
         ImGui::SetNextItemWidth(150.0f * uiScale);
         inputIntClamped("Final 3D Volume GPU Grid (n*n*n)", ctx.dataRes.volumeSampleGridRes, 1, 100);
         ImGui::SetNextItemWidth(150.0f * uiScale);
