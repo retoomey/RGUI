@@ -64,6 +64,9 @@ void productGridDimensions(const RgProductData& dt, size_t& numRows, size_t& num
   if (dt.kind == RgProductData::Kind::Radial && dt.radial) {
     numCols = dt.radial->numRadials;
     numRows = dt.radial->numGates;
+  } else if (dt.kind == RgProductData::Kind::TimeHeightGrid && dt.timeHeight) {
+    numRows = dt.timeHeight->numHeights;
+    numCols = dt.timeHeight->numTimes;
   } else if (const RgGridData* llg = dt.activeGrid(0)) {
     numRows = llg->numLats;
     numCols = llg->numLons;

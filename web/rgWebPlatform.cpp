@@ -84,7 +84,7 @@ RgJsonValue prefsToJson(const PrefState& state)
       j.set("syncTime", RgJsonValue::boolean(sg.syncTime));
       j.set("syncSubtype", RgJsonValue::boolean(sg.syncSubtype));
       j.set("syncSources", RgJsonValue::boolean(sg.syncSources));
-      j.set("syncVSlice", RgJsonValue::boolean(sg.syncVSlice));
+      j.set("syncCursor", RgJsonValue::boolean(sg.syncCursor));
       arr.pushBack(std::move(j));
     }
     root.set("syncGroups", std::move(arr));
@@ -400,7 +400,7 @@ bool prefsFromJson(const RgJsonValue& root, PrefState& out)
       out.syncGroups[i].syncTime = j.get("syncTime").asBool(out.syncGroups[i].syncTime);
       out.syncGroups[i].syncSubtype = j.get("syncSubtype").asBool(out.syncGroups[i].syncSubtype);
       out.syncGroups[i].syncSources = j.get("syncSources").asBool(out.syncGroups[i].syncSources);
-      out.syncGroups[i].syncVSlice = j.get("syncVSlice").asBool(out.syncGroups[i].syncVSlice);
+      out.syncGroups[i].syncCursor = j.get("syncCursor").asBool(out.syncGroups[i].syncCursor);
     }
   }
 

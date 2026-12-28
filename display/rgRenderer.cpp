@@ -1376,6 +1376,50 @@ void wg_Renderer::syncIsoFloorGPU(IsoGPU& gpu, int w, int h,
   gpu.uploadedFloorGen = floorGen;
 }
 
+void wg_Renderer::retireTimeHeightGPU(TimeHeightGPU& gpu)
+{
+  if (gpu.texView.id != SG_INVALID_ID) myRetiredViews.push_back(gpu.texView);
+  if (gpu.img.id != SG_INVALID_ID) myRetiredImages.push_back(gpu.img);
+  gpu = TimeHeightGPU{};
+}
+
+void wg_Renderer::syncTimeHeightGPU(TimeHeightGPU& gpu, int w, int h,
+                                    const std::vector<uint8_t>& rgba, uint64_t gen)
+{
+  if (!myInitialized) return;
+  if (gen == gpu.uploadedGen) return;
+
+  if (gpu.texView.id != SG_INVALID_ID) {
+    myRetiredViews.push_back(gpu.texView);
+    gpu.texView = {0};
+  }
+  if (gpu.img.id != SG_INVALID_ID) {
+    myRetiredImages.push_back(gpu.img);
+    gpu.img = {0};
+  }
+  gpu.texW = 0;
+  gpu.texH = 0;
+
+  if (w > 0 && h > 0 && rgba.size() >= static_cast<size_t>(w) * static_cast<size_t>(h) * 4) {
+    sg_image_desc idesc = {};
+    idesc.width = w;
+    idesc.height = h;
+    idesc.pixel_format = SG_PIXELFORMAT_RGBA8;
+    idesc.data = sg_range{rgba.data(), static_cast<size_t>(w) * static_cast<size_t>(h) * 4};
+    idesc.label = "wg_time_height_tex";
+    gpu.img = sg_make_image(&idesc);
+    if (gpu.img.id != SG_INVALID_ID) {
+      sg_view_desc tv = {};
+      tv.texture.image = gpu.img;
+      tv.label = "wg_time_height_tex_view";
+      gpu.texView = sg_make_view(&tv);
+      gpu.texW = w;
+      gpu.texH = h;
+    }
+  }
+  gpu.uploadedGen = gen;
+}
+
 void wg_Renderer::syncIsoSlotGPU(IsoSlotGPU& gpu, const IsoMeshData& mesh, uint64_t meshGen)
 {
   if (!myInitialized) return;

@@ -6,6 +6,7 @@
 #include <rConfig.h>
 #include <rConfigColorMap.h>
 #include <rConstants.h>
+#include <rDataTable.h>
 #include <rDataType.h>
 #include <rEventLoop.h>
 #include <rLatLonGrid.h>
@@ -15,6 +16,7 @@
 #include <rRadialSet.h>
 #include <rTime.h>
 #include <rTimeDuration.h>
+#include <rTimeHeightGrid.h>
 #include <rURL.h>
 #include <rUnit.h>
 
@@ -740,6 +742,110 @@ std::shared_ptr<RgHeightGridData> RgRapioService::convertLatLonHeightGrid(const 
   return out;
 }
 
+std::shared_ptr<RgTimeHeightData> RgRapioService::convertTimeHeightGrid(const rapio::TimeHeightGrid& thg)
+{
+  const size_t numTimes = thg.getNumTimes();
+  const size_t numHeights = thg.getNumHeights();
+  if (numTimes == 0 || numHeights == 0) return nullptr;
+
+  const auto data2D = thg.getFloat2DPtr(rapio::Constants::PrimaryDataName);
+  if (!data2D) return nullptr;
+
+  const auto timeArr = thg.getFloat1DPtr("Time");
+  const auto htArr = thg.getFloat1DPtr("Ht");
+
+  std::vector<float> rawTimes(numTimes);
+  std::vector<size_t> tOrder(numTimes);
+  for (size_t t = 0; t < numTimes; ++t) {
+    rawTimes[t] = (timeArr && t < timeArr->size()) ? (*timeArr)[t] : static_cast<float>(t * 300.0);
+    tOrder[t] = t;
+  }
+  std::sort(tOrder.begin(), tOrder.end(), [&](size_t a, size_t b) {
+    return rawTimes[a] < rawTimes[b];
+  });
+
+  std::vector<float> rawHeightsKm(numHeights);
+  std::vector<size_t> hOrder(numHeights);
+  for (size_t h = 0; h < numHeights; ++h) {
+    const float hMeters = (htArr && h < htArr->size()) ? (*htArr)[h] : static_cast<float>(h * 500.0);
+    rawHeightsKm[h] = hMeters / 1000.0f;
+    hOrder[h] = h;
+  }
+  std::sort(hOrder.begin(), hOrder.end(), [&](size_t a, size_t b) {
+    return rawHeightsKm[a] < rawHeightsKm[b];
+  });
+
+  auto out = std::make_shared<RgTimeHeightData>();
+  const rapio::LLH loc = thg.getLocation();
+  out->location = RgLLH(loc.getLatitudeDeg(), loc.getLongitudeDeg(), loc.getHeightKM());
+  out->baseTime = RgTime(thg.getTime().getSecondsSinceEpoch());
+  out->numTimes = numTimes;
+  out->numHeights = numHeights;
+  out->timeOffsetsSec.resize(numTimes);
+  out->heightsKm.resize(numHeights);
+  out->values.resize(numTimes * numHeights);
+
+  for (size_t ti = 0; ti < numTimes; ++ti) {
+    out->timeOffsetsSec[ti] = rawTimes[tOrder[ti]];
+  }
+  for (size_t hi = 0; hi < numHeights; ++hi) {
+    out->heightsKm[hi] = rawHeightsKm[hOrder[hi]];
+  }
+  for (size_t ti = 0; ti < numTimes; ++ti) {
+    const size_t srcT = tOrder[ti];
+    for (size_t hi = 0; hi < numHeights; ++hi) {
+      out->values[ti * numHeights + hi] = (*data2D)[srcT][hOrder[hi]];
+    }
+  }
+  return out;
+}
+
+std::shared_ptr<RgDataTableData> RgRapioService::convertDataTable(const rapio::DataTable& dt)
+{
+  const auto& colNames = dt.getColumnNames();
+  if (colNames.empty()) return nullptr;
+
+  auto out = std::make_shared<RgDataTableData>();
+  const rapio::LLH loc = dt.getLocation();
+  out->origin = RgLLH(loc.getLatitudeDeg(), loc.getLongitudeDeg(), loc.getHeightKM());
+  out->time = RgTime(dt.getTime().getSecondsSinceEpoch());
+  out->numRows = dt.getRowCount();
+  out->columns.reserve(colNames.size());
+
+  for (const std::string& name : colNames) {
+    const rapio::DataColumn& srcCol = dt.getColumn(name);
+    RgTableColumn dst;
+    dst.name = name;
+    dst.units = srcCol.getUnits();
+    if (dst.units == "dimensionless") dst.units.clear();
+
+    switch (srcCol.getType()) {
+      case rapio::DataColumn::Type::Integer: {
+        dst.type = RgTableColumn::Type::Integer;
+        const auto& srcVec = srcCol.getIntVector();
+        dst.intVals.reserve(srcVec.size());
+        for (int v : srcVec) dst.intVals.push_back(static_cast<int32_t>(v));
+        break;
+      }
+      case rapio::DataColumn::Type::Float: {
+        dst.type = RgTableColumn::Type::Float;
+        dst.floatVals = srcCol.getFloatVector();
+        break;
+      }
+      case rapio::DataColumn::Type::String:
+      default: {
+        dst.type = RgTableColumn::Type::String;
+        dst.strVals = srcCol.getStringVector();
+        break;
+      }
+    }
+    out->columns.push_back(std::move(dst));
+  }
+
+  out->detectSemanticColumns();
+  return out;
+}
+
 bool RgRapioService::resolveRecord(const std::string& sourceName, const RecordEntry& entry,
                                    rapio::Record& outRec) const
 {
@@ -775,6 +881,14 @@ bool RgRapioService::loadProductFromRecord(const rapio::Record& rec, RgProductDa
     outData.heightGrid = convertLatLonHeightGrid(*llhg);
     if (!outData.heightGrid) return false;
     outData.kind = RgProductData::Kind::LatLonHeightGrid;
+  } else if (const auto* thg = dynamic_cast<const rapio::TimeHeightGrid*>(dt.get())) {
+    outData.timeHeight = convertTimeHeightGrid(*thg);
+    if (!outData.timeHeight) return false;
+    outData.kind = RgProductData::Kind::TimeHeightGrid;
+  } else if (const auto* tab = dynamic_cast<const rapio::DataTable*>(dt.get())) {
+    outData.dataTable = convertDataTable(*tab);
+    if (!outData.dataTable) return false;
+    outData.kind = RgProductData::Kind::DataTable;
   } else if (const auto* llg = dynamic_cast<const rapio::LatLonGrid*>(dt.get())) {
     outData.grid = convertLatLonGrid(*llg);
     if (!outData.grid) return false;

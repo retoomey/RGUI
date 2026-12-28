@@ -395,19 +395,33 @@ void wg_App::drawToolbar()
 
     // Group 1: Navigate (Back, Sync, Next, Latest | Loop, Auto-Update)
     drawToolbarGroup([&]() {
-      std::string backTip = (hasSel && nav.prevTime.valid)
-                              ? ("Back: " + wg_DataManager::formatTimeHMS(nav.prevTime.entry.time))
-                              : "Back (None)";
+      const TimeHeightStepInfo thStep = (hasSel && selLayer)
+        ? computeTimeHeightStepInfo(*selLayer, nav)
+        : TimeHeightStepInfo{};
+
+      const bool canBack = thStep.active ? thStep.canPrev : (hasSel && nav.prevTime.valid);
+      std::string backTip;
+      if (thStep.active) {
+        backTip = thStep.canPrev
+          ? ((thStep.prevIsFileRollover ? "Back (prev file): " : "Back: ") +
+             wg_DataManager::formatTimeHMS(thStep.prevDisplayTime))
+          : "Back (None)";
+      } else {
+        backTip = (hasSel && nav.prevTime.valid)
+          ? ("Back: " + wg_DataManager::formatTimeHMS(nav.prevTime.entry.time))
+          : "Back (None)";
+      }
       if (drawToolbarIconButton("##tb_back", myIcons, IconId::NavBack, backTip.c_str(),
-                                false, hasSel && nav.prevTime.valid,
+                                false, canBack,
                                 btnSz, iconSz) && pane && selLayer) {
-        gotoRecord(*pane, pane->selectedProductIdx, nav.prevTime.entry, NavKind::Time);
+        stepSelectedLayerTime(*pane, -1);
       }
       ImGui::SameLine();
 
-      const bool canSync = hasSel && (selLayer->currentTime != simTime);
+      const RgTime layerSyncTime = thStep.active ? thStep.curSubTime : (selLayer ? selLayer->currentTime : RgTime{});
+      const bool canSync = hasSel && (layerSyncTime != simTime);
       std::string syncTip = canSync
-                              ? ("Sync Simtime to " + wg_DataManager::formatTimeHMS(selLayer->currentTime))
+                              ? ("Sync Simtime to " + wg_DataManager::formatTimeHMS(layerSyncTime))
                               : "Synced";
       if (drawToolbarIconButton("##tb_sync", myIcons, IconId::NavSync, syncTip.c_str(),
                                 false, canSync,
@@ -416,25 +430,42 @@ void wg_App::drawToolbar()
       }
       ImGui::SameLine();
 
-      std::string nextTip = (hasSel && nav.nextTime.valid)
-                              ? ("Next: " + wg_DataManager::formatTimeHMS(nav.nextTime.entry.time))
-                              : "Next (At latest)";
+      const bool canNext = thStep.active ? thStep.canNext : (hasSel && nav.nextTime.valid);
+      std::string nextTip;
+      if (thStep.active) {
+        nextTip = thStep.canNext
+          ? ((thStep.nextIsFileRollover ? "Next (next file): " : "Next: ") +
+             wg_DataManager::formatTimeHMS(thStep.nextDisplayTime))
+          : "Next (At latest)";
+      } else {
+        nextTip = (hasSel && nav.nextTime.valid)
+          ? ("Next: " + wg_DataManager::formatTimeHMS(nav.nextTime.entry.time))
+          : "Next (At latest)";
+      }
       if (drawToolbarIconButton("##tb_next", myIcons, IconId::NavNext, nextTip.c_str(),
-                                false, hasSel && nav.nextTime.valid,
+                                false, canNext,
                                 btnSz, iconSz) && pane && selLayer) {
-        gotoRecord(*pane, pane->selectedProductIdx, nav.nextTime.entry, NavKind::Time);
+        stepSelectedLayerTime(*pane, 1);
       }
       ImGui::SameLine();
 
-      const bool canLatest = hasSel && nav.latestTime.valid &&
-                             (nav.latestTime.entry.time != selLayer->currentTime);
-      std::string latestTip = canLatest
-                                ? ("Latest: " + wg_DataManager::formatTimeHMS(nav.latestTime.entry.time))
-                                : "Latest (Already at latest)";
+      const bool canLatest = thStep.active
+        ? thStep.canLatest
+        : (hasSel && nav.latestTime.valid && (nav.latestTime.entry.time != selLayer->currentTime));
+      std::string latestTip;
+      if (thStep.active) {
+        latestTip = thStep.canLatest
+          ? ("Latest: " + wg_DataManager::formatTimeHMS(thStep.latestDisplayTime))
+          : "Latest (Already at latest)";
+      } else {
+        latestTip = canLatest
+          ? ("Latest: " + wg_DataManager::formatTimeHMS(nav.latestTime.entry.time))
+          : "Latest (Already at latest)";
+      }
       if (drawToolbarIconButton("##tb_latest", myIcons, IconId::NavLatest, latestTip.c_str(),
                                 false, canLatest,
                                 btnSz, iconSz) && pane && selLayer) {
-        gotoRecord(*pane, pane->selectedProductIdx, nav.latestTime.entry, NavKind::Time);
+        stepSelectedLayerTime(*pane, 999);
       }
       ImGui::SameLine();
 

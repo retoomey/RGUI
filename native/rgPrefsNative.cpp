@@ -753,7 +753,7 @@ bool wg_Prefs::load(const std::string& customPath, PrefState& outState)
               readBoolValueChild(gnKv.second, "sources", outState.syncGroups[g].syncSources);
               readBoolValueChild(gnKv.second, "subtype", outState.syncGroups[g].syncSubtype);
               readBoolValueChild(gnKv.second, "time", outState.syncGroups[g].syncTime);
-              readBoolValueChild(gnKv.second, "vslice", outState.syncGroups[g].syncVSlice);
+              readBoolValueChild(gnKv.second, "cursor", outState.syncGroups[g].syncCursor);
             }
           }
         }
@@ -1327,7 +1327,7 @@ bool wg_Prefs::save(const PrefState& state)
     setOptionBool(optionsElem, {"syncgroup", grpTag, "sources"}, sg.syncSources);
     setOptionBool(optionsElem, {"syncgroup", grpTag, "subtype"}, sg.syncSubtype);
     setOptionBool(optionsElem, {"syncgroup", grpTag, "time"}, sg.syncTime);
-    setOptionBool(optionsElem, {"syncgroup", grpTag, "vslice"}, sg.syncVSlice);
+    setOptionBool(optionsElem, {"syncgroup", grpTag, "cursor"}, sg.syncCursor);
   }
 
   // <ui> (Dear ImGui preferences)

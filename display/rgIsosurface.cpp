@@ -1033,7 +1033,7 @@ void IsoBoxState::computeChartExtents(float& hx, float& hy, float& hz,
   hx = static_cast<float>(std::max(0.15, widthKm / maxHoriz));
   hy = static_cast<float>(std::max(0.15, depthKm / maxHoriz));
   const double zScale = std::clamp(static_cast<double>(chartZScale), 0.5, 12.0);
-  hz = static_cast<float>(std::clamp(2.0 * (heightKm / maxHoriz) * zScale, 0.35, 2.2));
+  hz = static_cast<float>(std::clamp(2.0 * (heightKm / maxHoriz) * zScale, 0.35, 2.8));
 
   if (outWidthKm) *outWidthKm = widthKm;
   if (outDepthKm) *outDepthKm = depthKm;

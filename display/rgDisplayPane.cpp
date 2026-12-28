@@ -477,6 +477,7 @@ void wg_App::drawDockSpaceAndPanes()
           const RgColorMap* cmPtr = nullptr;
           std::string keyId;
           const LoadedProduct* lp = myData.requestProduct(pl.sourceName, pl.currentRecord);
+          if (lp && lp->data.kind == RgProductData::Kind::DataTable) continue;
           if (lp && lp->colorMap) {
             cmPtr = lp->colorMap.get();
             keyId = !lp->colorMapName.empty() ? lp->colorMapName : lp->units;
@@ -555,7 +556,21 @@ void wg_App::drawDockSpaceAndPanes()
       const LoadedProduct* tableLoaded = findPaneTableProduct(pane, &tableLayer);
       const int tableHeightLayerIdx = tableLayer ? tableLayer->heightLayerIdx : 0;
 
-      const int leftViewCount = (pane.show2DTable ? 1 : 0) +
+      const ProductLayer* thLayer = nullptr;
+      const LoadedProduct* thLoaded = findPaneTimeHeightProduct(pane, &thLayer);
+      const bool showThChart = (thLoaded != nullptr && thLayer != nullptr && pane.timeHeight.showChart);
+
+      const ProductLayer* dtLayer = nullptr;
+      const LoadedProduct* dtLoaded = findPaneDataTableProduct(pane, &dtLayer);
+      const bool showDtView = (dtLoaded != nullptr && dtLayer != nullptr && pane.dataTable.showTable);
+
+      const bool thFullPane = (showThChart && pane.timeHeight.fullPaneMode) ||
+                              (showDtView && pane.dataTable.fullPaneMode) ||
+                              (pane.iso.enabled && pane.iso.showChartPanel && pane.iso.fullPaneMode);
+
+      const int leftViewCount = (showThChart ? 1 : 0) +
+                                (showDtView ? 1 : 0) +
+                                (pane.show2DTable ? 1 : 0) +
                                 (pane.slice.showVerticalSlice ? 1 : 0) +
                                 (pane.slice.showCappiView ? 1 : 0) +
                                 ((pane.iso.enabled && pane.iso.showChartPanel) ? 1 : 0) +
@@ -564,52 +579,65 @@ void wg_App::drawDockSpaceAndPanes()
       const bool hasLeftCol = (leftViewCount > 0);
       float leftColW = 0.0f;
       float sepW = 0.0f;
-      if (hasLeftCol && vpW >= 260.0f) {
+      if (thFullPane) {
+        leftColW = vpW;
+        sepW = 0.0f;
+      } else if (hasLeftCol && vpW >= 260.0f) {
         sepW = 3.0f;
         leftColW = std::floor(std::clamp(vpW * pane.tableSplitFrac, 130.0f, vpW - 130.0f - sepW));
       }
-      const float tableW = (pane.show2DTable && leftColW > 0.0f) ? leftColW : 0.0f;
+      const float tableW = (pane.show2DTable && !thFullPane && leftColW > 0.0f) ? leftColW : 0.0f;
       const float tableH = (leftViewCount > 0) ? std::max(24.0f, vpH / static_cast<float>(leftViewCount)) : vpH;
       if (!pane.show2DTable) {
         pane.table2D.hasVisibleRange = false;
         pane.table2D.initializedView = false;
         pane.table2D.dragging = false;
         pane.table2D.hasSyncedTarget = false;
+        pane.table2D.lastViewRect = SliceRect2f{};
+        pane.table2D.lastTableRect = SliceRect2f{};
       }
 
       const ImVec2 tblMin(vpLeftX, winPos.y + topOffset);
       const ImVec2 tblMax(vpLeftX + leftColW, winPos.y + topOffset + vpH);
 
-      const int glW = std::max(static_cast<int>(vpW - leftColW - sepW), 1);
-      const int glH = std::max(static_cast<int>(vpH), 1);
-      pane.fbo.ensureSize(glW, glH);
-
-      ImGui::SetCursorScreenPos(ImVec2(vpLeftX + leftColW + sepW, winPos.y + topOffset));
-      ImVec2 imgPos = ImGui::GetCursorScreenPos();
-      ImVec2 imgSize(static_cast<float>(glW), static_cast<float>(glH));
-      ImGui::Image(pane.fbo.imguiTexId(), imgSize, ImVec2(0, 1), ImVec2(1, 0));
-
-      // Border highlight around viewport
-      if (showActiveBorder) {
-        dl->AddRect(imgPos, ImVec2(imgPos.x + imgSize.x, imgPos.y + imgSize.y),
-                    activeBorderCol, 0.0f, 0, activeBorderW);
+      const int glW = thFullPane ? 0 : std::max(static_cast<int>(vpW - leftColW - sepW), 1);
+      const int glH = thFullPane ? 0 : std::max(static_cast<int>(vpH), 1);
+      if (!thFullPane) {
+        pane.fbo.ensureSize(glW, glH);
       }
 
-      // Mouse interaction inside 3D viewport (processed before drawPaneTable2D so live tracking updates same frame)
-      const bool hovered = ImGui::IsItemHovered();
+      ImVec2 imgPos(vpLeftX + leftColW + sepW, winPos.y + topOffset);
+      ImVec2 imgSize(static_cast<float>(glW), static_cast<float>(glH));
+      bool hovered = false;
       ImGuiIO& io = ImGui::GetIO();
-      const double aspect = static_cast<double>(glW) / static_cast<double>(glH);
+      const double aspect = (!thFullPane && glH > 0)
+        ? (static_cast<double>(glW) / static_cast<double>(glH))
+        : 1.0;
       auto toNDC = [&](const ImVec2& mp, double& nx, double& ny) {
         nx = ((mp.x - imgPos.x) / std::max(imgSize.x, 1.0f)) * 2.0 - 1.0;
         ny = 1.0 - ((mp.y - imgPos.y) / std::max(imgSize.y, 1.0f)) * 2.0;
       };
+      if (!thFullPane) {
+        ImGui::SetCursorScreenPos(imgPos);
+        ImGui::Image(pane.fbo.imguiTexId(), imgSize, ImVec2(0, 1), ImVec2(1, 0));
 
+        // Border highlight around viewport
+        if (showActiveBorder) {
+          dl->AddRect(imgPos, ImVec2(imgPos.x + imgSize.x, imgPos.y + imgSize.y),
+                      activeBorderCol, 0.0f, 0, activeBorderW);
+        }
+
+        hovered = ImGui::IsItemHovered();
+      }
+
+      // Mouse interaction inside 3D viewport (processed before drawPaneTable2D so live tracking updates same frame)
       const SliceProbe& probe = sliceProbeForPane(pane);
       const bool sliceSupported = (pane.slice.supportStatus == SliceSupportStatus::Supported);
       const bool canInteractSlice =
-        (probe.dragOwnerPaneId == pane.id) ||
-        (sliceSupported && (pane.slice.showSliceLine ||
-                            (probe.mode == VSliceMode::StartLine && pane.slice.showVerticalSlice)));
+        !thFullPane &&
+        ((probe.dragOwnerPaneId == pane.id) ||
+         (sliceSupported && (pane.slice.showSliceLine ||
+                             (probe.mode == VSliceMode::StartLine && pane.slice.showVerticalSlice))));
 
       bool vsliceHandledDrag = false;
       if (canInteractSlice) {
@@ -618,7 +646,7 @@ void wg_App::drawDockSpaceAndPanes()
       }
 
       bool isoHandledDrag = false;
-      if (!vsliceHandledDrag &&
+      if (!thFullPane && !vsliceHandledDrag &&
           (pane.iso.dragging || (sliceSupported && pane.iso.enabled && pane.iso.showBox))) {
         isoHandledDrag = handleIsoBox3DWorldInteraction(
           pane, pane.camera, pane.flatProjection, imgPos, imgSize, aspect, hovered);
@@ -699,11 +727,13 @@ void wg_App::drawDockSpaceAndPanes()
             size_t tRows = 0, tCols = 0;
             productGridDimensions(tableLoaded->data, tRows, tCols);
             if (tRows > 0 && tCols > 0) {
-              const Table2DMetrics tm = computeTable2DMetrics();
+              const Table2DMetrics tm = computeTable2DMetrics(pane.table2D.fontScale);
+              const float tbH = table2DToolbarHeight();
+              const float bodyH = std::max(1.0f, tableH - tbH);
               const float lw = std::min(tm.leftHeaderW, tableW * 0.45f);
-              const float th = std::min(tm.topHeaderH, tableH * 0.45f);
+              const float th = std::min(tm.topHeaderH, bodyH * 0.45f);
               const double dw = std::max(1.0, static_cast<double>(tableW - lw));
-              const double dh = std::max(1.0, static_cast<double>(tableH - th));
+              const double dh = std::max(1.0, static_cast<double>(bodyH - th));
               pane.table2D.trackedRow = std::min(hitRow, tRows - 1);
               pane.table2D.trackedCol = std::min(hitCol, tCols - 1);
               pane.table2D.trackedRowF = static_cast<double>(pane.table2D.trackedRow) + 0.5;
@@ -751,13 +781,53 @@ void wg_App::drawDockSpaceAndPanes()
 
       dl->PushClipRect(imgPos, ImVec2(imgPos.x + imgSize.x, imgPos.y + imgSize.y), true);
 
+      // Draw TimeHeightGrid profile station anchor markers on the 3D/2D map
+      if (!thFullPane && glW > 0 && glH > 0) {
+        drawDataTableMapOverlay(pane, dl, imgPos, imgSize, aspect, hovered, anyCameraDrag);
+        for (size_t pi = 0; pi < pane.products.size(); ++pi) {
+          if (!shouldProductShow(pane, pi)) continue;
+          const auto& pl = pane.products[pi];
+          const LoadedProduct* lp = myData.getCachedProduct(pl.sourceName, pl.currentRecord);
+          if (!lp || lp->data.kind != RgProductData::Kind::TimeHeightGrid ||
+              !lp->data.timeHeight || !lp->data.timeHeight->valid()) {
+            continue;
+          }
+          const auto& loc = lp->data.timeHeight->location;
+          const Vec3d anchorEcef = latLonHeightToECEF(loc.latDeg, loc.lonDeg,
+                                                      pane.flatProjection ? 0.25 : loc.heightKm);
+          ImVec2 aPt;
+          if (projectECEFToScreen(pane.camera, aspect, imgPos, imgSize, anchorEcef, aPt)) {
+            const bool isSel = (static_cast<int>(pi) == pane.selectedProductIdx);
+            const ImU32 pinCol = isSel ? IM_COL32(64, 240, 255, 255) : IM_COL32(255, 200, 70, 240);
+            const ImU32 bgCol = IM_COL32(0, 0, 0, 220);
+            const float r = isSel ? 7.5f : 6.0f;
+            const ImVec2 d0(aPt.x, aPt.y - r), d1(aPt.x + r, aPt.y),
+                         d2(aPt.x, aPt.y + r), d3(aPt.x - r, aPt.y);
+            dl->AddQuadFilled(d0, d1, d2, d3, bgCol);
+            dl->AddQuad(d0, d1, d2, d3, pinCol, 2.0f);
+            dl->AddCircleFilled(aPt, 2.2f, pinCol, 12);
+            char pinLbl[96];
+            std::snprintf(pinLbl, sizeof(pinLbl), "%s (%.2f, %.2f)",
+                          myData.getShortName(pl.productName).c_str(), loc.latDeg, loc.lonDeg);
+            const ImVec2 lblSz = ImGui::CalcTextSize(pinLbl);
+            float lx = aPt.x + r + 5.0f;
+            if (lx + lblSz.x > imgPos.x + imgSize.x - 4.0f) {
+              lx = aPt.x - r - 5.0f - lblSz.x;
+            }
+            lx = std::clamp(lx, imgPos.x + 4.0f,
+                            std::max(imgPos.x + 4.0f, imgPos.x + imgSize.x - lblSz.x - 4.0f));
+            drawOutlinedText(dl, ImVec2(lx, aPt.y - lblSz.y * 0.5f), pinCol, pinLbl);
+          }
+        }
+      }
+
       // Draw VSlice 3D World arrow & handle controls (hidden if product does not support slicing)
-      if (sliceSupported && pane.slice.showSliceLine) {
+      if (!thFullPane && sliceSupported && pane.slice.showSliceLine) {
         drawVSlice3DWorldOverlay(pane, pane.camera, pane.flatProjection, dl, imgPos, imgSize, aspect);
       }
 
       // Draw Isosurface bounding box drag handles
-      if (sliceSupported && pane.iso.enabled && pane.iso.showBox) {
+      if (!thFullPane && sliceSupported && pane.iso.enabled && pane.iso.showBox) {
         drawIsoBox3DWorldOverlay(pane, pane.camera, pane.flatProjection, dl, imgPos, imgSize, aspect);
       }
 
@@ -1052,6 +1122,13 @@ void wg_App::drawDockSpaceAndPanes()
       pane.slice.lastVSliceDataRect = SliceRect2f{};
       pane.iso.lastIsoViewRect = SliceRect2f{};
       pane.iso.lastIsoCanvasRect = SliceRect2f{};
+      pane.timeHeight.lastViewRect = SliceRect2f{};
+      pane.timeHeight.lastChartNoToolbarRect = SliceRect2f{};
+      pane.timeHeight.lastDataRect = SliceRect2f{};
+      pane.dataTable.lastViewRect = SliceRect2f{};
+      pane.dataTable.lastTrendViewRect = SliceRect2f{};
+      pane.dataTable.lastTrendNoToolbarRect = SliceRect2f{};
+      pane.dataTable.lastTrendPlotRect = SliceRect2f{};
       if (hasLeftCol && leftColW > 0.0f) {
         bool leftActivate = false;
         drawLeftSubViewColumn(pane, tableLoaded, tableHeightLayerIdx, tblMin, tblMax, leftActivate,
@@ -1062,24 +1139,28 @@ void wg_App::drawDockSpaceAndPanes()
           myActivePaneIdx = static_cast<int>(i);
         }
 
-        ImGui::SetCursorScreenPos(ImVec2(tblMax.x, tblMin.y));
-        std::string splitId = "##left_split_" + std::to_string(pane.id);
-        ImGui::InvisibleButton(splitId.c_str(), ImVec2(sepW, vpH));
-        const bool splitHover = ImGui::IsItemHovered();
-        const bool splitActive = ImGui::IsItemActive();
-        if (splitHover || splitActive) {
-          ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
+        if (!thFullPane && sepW > 0.0f) {
+          ImGui::SetCursorScreenPos(ImVec2(tblMax.x, tblMin.y));
+          std::string splitId = "##left_split_" + std::to_string(pane.id);
+          ImGui::InvisibleButton(splitId.c_str(), ImVec2(sepW, vpH));
+          const bool splitHover = ImGui::IsItemHovered();
+          const bool splitActive = ImGui::IsItemActive();
+          if (splitHover || splitActive) {
+            ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
+          }
+          if (splitActive && ImGui::IsMouseDragging(ImGuiMouseButton_Left, 0.0f)) {
+            pane.tableSplitFrac = std::clamp((io.MousePos.x - vpLeftX) / vpW, 0.15f, 0.85f);
+          }
+          if (splitHover && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+            pane.tableSplitFrac = 0.5f;
+          }
+          const ImU32 sepCol = (pane.slice.hasAnyLeftSubView() ||
+                                (pane.iso.enabled && pane.iso.showChartPanel) ||
+                                showThChart || showDtView)
+            ? ((splitHover || splitActive) ? IM_COL32(210, 45, 45, 255) : IM_COL32(160, 35, 35, 255))
+            : ((splitHover || splitActive) ? IM_COL32(160, 160, 175, 255) : IM_COL32(80, 80, 90, 255));
+          dl->AddRectFilled(ImVec2(tblMax.x, tblMin.y), ImVec2(imgPos.x, tblMax.y), sepCol);
         }
-        if (splitActive && ImGui::IsMouseDragging(ImGuiMouseButton_Left, 0.0f)) {
-          pane.tableSplitFrac = std::clamp((io.MousePos.x - vpLeftX) / vpW, 0.15f, 0.85f);
-        }
-        if (splitHover && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
-          pane.tableSplitFrac = 0.5f;
-        }
-        const ImU32 sepCol = (pane.slice.hasAnyLeftSubView() || (pane.iso.enabled && pane.iso.showChartPanel))
-          ? ((splitHover || splitActive) ? IM_COL32(210, 45, 45, 255) : IM_COL32(160, 35, 35, 255))
-          : ((splitHover || splitActive) ? IM_COL32(160, 160, 175, 255) : IM_COL32(80, 80, 90, 255));
-        dl->AddRectFilled(ImVec2(tblMax.x, tblMin.y), ImVec2(imgPos.x, tblMax.y), sepCol);
       }
 
       // Pinned 2D Table location / camera target marker (drawn after 2D Table interaction so it updates same frame)
@@ -1157,22 +1238,43 @@ void wg_App::drawDockSpaceAndPanes()
           pane.looping = !pane.looping;
         }
         if (selLayer && selLayer->hasRecord) {
-          auto times = myData.getTimesForSubtype(selLayer->sourceName, selLayer->productName, selLayer->subtype);
-          if (!times.empty()) {
-            int curIdx = 0;
-            for (size_t k = 0; k < times.size(); ++k) {
-              if (times[k].time == selLayer->currentTime) { curIdx = static_cast<int>(k); break; }
-            }
+          const bool lbIsTHG = selLoaded &&
+                               selLoaded->data.kind == RgProductData::Kind::TimeHeightGrid &&
+                               selLoaded->data.timeHeight &&
+                               selLoaded->data.timeHeight->valid() &&
+                               selLoaded->data.timeHeight->numTimes >= 2;
+          if (lbIsTHG) {
+            const auto& th = *selLoaded->data.timeHeight;
+            int curSub = static_cast<int>(th.clampTimeIndex(selLayer->subTimeIdx));
             ImGui::SameLine();
             const float counterW = ImGui::CalcTextSize("999 / 999 (23:59:59)").x;
             const float sliderW = std::max(80.0f, winAvail.x - playBtnW - counterW - st.ItemSpacing.x * 3.0f - 12.0f);
             ImGui::SetNextItemWidth(sliderW);
-            if (ImGui::SliderInt("##loopframe", &curIdx, 0, static_cast<int>(times.size()) - 1)) {
-              gotoRecord(pane, pane.selectedProductIdx, times[curIdx], NavKind::Time);
+            if (ImGui::SliderInt("##loopframe", &curSub, 0, static_cast<int>(th.numTimes) - 1)) {
+              setLayerSubTimeIndex(pane, pane.selectedProductIdx, curSub,
+                                   pane.timeHeight.syncSubTime, true);
             }
             ImGui::SameLine();
-            ImGui::Text("%d / %zu (%s)", curIdx + 1, times.size(),
-                        wg_DataManager::formatTimeHMS(times[curIdx].time).c_str());
+            ImGui::Text("%d / %zu (%s)", curSub + 1, th.numTimes,
+                        th.formatSubTimeHMS(curSub).c_str());
+          } else {
+            auto times = myData.getTimesForSubtype(selLayer->sourceName, selLayer->productName, selLayer->subtype);
+            if (!times.empty()) {
+              int curIdx = 0;
+              for (size_t k = 0; k < times.size(); ++k) {
+                if (times[k].time == selLayer->currentTime) { curIdx = static_cast<int>(k); break; }
+              }
+              ImGui::SameLine();
+              const float counterW = ImGui::CalcTextSize("999 / 999 (23:59:59)").x;
+              const float sliderW = std::max(80.0f, winAvail.x - playBtnW - counterW - st.ItemSpacing.x * 3.0f - 12.0f);
+              ImGui::SetNextItemWidth(sliderW);
+              if (ImGui::SliderInt("##loopframe", &curIdx, 0, static_cast<int>(times.size()) - 1)) {
+                gotoRecord(pane, pane.selectedProductIdx, times[curIdx], NavKind::Time);
+              }
+              ImGui::SameLine();
+              ImGui::Text("%d / %zu (%s)", curIdx + 1, times.size(),
+                          wg_DataManager::formatTimeHMS(times[curIdx].time).c_str());
+            }
           }
         }
         ImGui::EndChild();
@@ -1189,9 +1291,24 @@ void wg_App::drawDockSpaceAndPanes()
         isoDr.valid() &&
         io.MousePos.x >= isoDr.x0 && io.MousePos.x <= isoDr.x1 &&
         io.MousePos.y >= isoDr.y0 && io.MousePos.y <= isoDr.y1;
+      const SliceRect2f& thDr = pane.timeHeight.lastViewRect;
+      const bool overTimeHeight =
+        thDr.valid() &&
+        io.MousePos.x >= thDr.x0 && io.MousePos.x <= thDr.x1 &&
+        io.MousePos.y >= thDr.y0 && io.MousePos.y <= thDr.y1;
+      const SliceRect2f& dtDr = pane.dataTable.lastViewRect;
+      const bool overDataTable =
+        dtDr.valid() &&
+        io.MousePos.x >= dtDr.x0 && io.MousePos.x <= dtDr.x1 &&
+        io.MousePos.y >= dtDr.y0 && io.MousePos.y <= dtDr.y1;
+      const SliceRect2f& t2dDr = pane.table2D.lastViewRect;
+      const bool overTable2D =
+        pane.show2DTable && t2dDr.valid() &&
+        io.MousePos.x >= t2dDr.x0 && io.MousePos.x <= t2dDr.x1 &&
+        io.MousePos.y >= t2dDr.y0 && io.MousePos.y <= t2dDr.y1;
       const bool paneHovered = ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows) &&
                                ImGui::IsMouseHoveringRect(pane.lastContentMin, pane.lastContentMax);
-      if (paneHovered && !overVSlice2D && !overIsoChart && ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
+      if (paneHovered && !overVSlice2D && !overIsoChart && !overTimeHeight && !overDataTable && !overTable2D && ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
         myRClickPressPaneId = pane.id;
         myRClickDragged = false;
         myRClickSimTime = effectivePaneSimTime(pane);
@@ -1340,7 +1457,7 @@ void wg_App::drawDockSpaceAndPanes()
   for (const auto& rf : readoutFrames) {
     if (rf.hovered && !rf.dragging && rf.cursorPt.valid) {
       const int g = myPanes[rf.paneIdx].syncGroup;
-      if (g >= 0 && g < kNumSyncGroups) {
+      if (g >= 0 && g < kNumSyncGroups && mySyncGroups[g].syncCursor) {
         groupReadout[g] = rf.cursorPt;
         hoveredGroupPaneId[g] = myPanes[rf.paneIdx].id;
       }
@@ -1355,6 +1472,7 @@ void wg_App::drawDockSpaceAndPanes()
     if (rf.hovered && !rf.dragging && rf.cursorPt.valid) {
       targetPt = rf.cursorPt;
     } else if (pane.syncGroup >= 0 && pane.syncGroup < kNumSyncGroups &&
+               mySyncGroups[pane.syncGroup].syncCursor &&
                groupReadout[pane.syncGroup].valid &&
                hoveredGroupPaneId[pane.syncGroup] != pane.id) {
       targetPt = groupReadout[pane.syncGroup];
@@ -1366,11 +1484,13 @@ void wg_App::drawDockSpaceAndPanes()
           size_t tRows = 0, tCols = 0;
           productGridDimensions(rf.tableLoaded->data, tRows, tCols);
           if (tRows > 0 && tCols > 0) {
-            const Table2DMetrics tm = computeTable2DMetrics();
+            const Table2DMetrics tm = computeTable2DMetrics(pane.table2D.fontScale);
+            const float tbH = table2DToolbarHeight();
+            const float bodyH = std::max(1.0f, rf.vpH - tbH);
             const float lw = std::min(tm.leftHeaderW, rf.tableW * 0.45f);
-            const float th = std::min(tm.topHeaderH, rf.vpH * 0.45f);
+            const float th = std::min(tm.topHeaderH, bodyH * 0.45f);
             const double dw = std::max(1.0, static_cast<double>(rf.tableW - lw));
-            const double dh = std::max(1.0, static_cast<double>(rf.vpH - th));
+            const double dh = std::max(1.0, static_cast<double>(bodyH - th));
             pane.table2D.trackedRow = std::min(hr, tRows - 1);
             pane.table2D.trackedCol = std::min(hc, tCols - 1);
             pane.table2D.hasTrackedCell = true;

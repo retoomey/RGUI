@@ -210,6 +210,18 @@ void wg_App::drawProductsTab(DisplayPane* pane)
                          selLoaded->data.kind == RgProductData::Kind::LatLonHeightGrid &&
                          selLoaded->data.heightGrid &&
                          !selLoaded->data.heightGrid->layers.empty();
+  const bool selIsTHG = selLoaded &&
+                        selLoaded->data.kind == RgProductData::Kind::TimeHeightGrid &&
+                        selLoaded->data.timeHeight &&
+                        selLoaded->data.timeHeight->valid();
+  if (selIsTHG && selLayer) {
+    syncLayerSubTimeToLoaded(*selLayer, selLoaded);
+    if (selLayer->pendingSyncSubTimeOnLoad) {
+      selLayer->pendingSyncSubTimeOnLoad = false;
+      setLayerSubTimeIndex(*pane, pane->selectedProductIdx, selLayer->subTimeIdx,
+                           pane->timeHeight.syncSubTime, true);
+    }
+  }
   ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,
                       ImVec2(myUiMetrics.statusBarPadX, myUiMetrics.statusBarPadY));
   ImGui::BeginChild("##ctrl_status", ImVec2(0.0f, myUiMetrics.statusBarH), true, ImGuiWindowFlags_NoScrollbar);
@@ -220,6 +232,14 @@ void wg_App::drawProductsTab(DisplayPane* pane)
       const size_t k = hg.clampLayer(selLayer->heightLayerIdx);
       status += " " + hg.formatLayerLabel(static_cast<int>(k), myReadoutPrefs.englishUnits);
       status += " [Layer " + std::to_string(k + 1) + "/" + std::to_string(hg.layers.size()) + "]";
+    } else if (selIsTHG) {
+      const auto& th = *selLoaded->data.timeHeight;
+      const size_t k = th.clampTimeIndex(selLayer->subTimeIdx);
+      if (!selLayer->subtype.empty()) {
+        status += " " + selLayer->subtype;
+      }
+      status += " | Sub: " + th.formatSubTimeHMS(static_cast<int>(k)) + "Z";
+      status += " [" + std::to_string(k + 1) + "/" + std::to_string(th.numTimes) + "]";
     } else if (!selLayer->subtype.empty()) {
       status += " " + selLayer->subtype;
     }
@@ -265,6 +285,53 @@ void wg_App::drawProductsTab(DisplayPane* pane)
     }
     ImGui::SetNextItemWidth(-1.0f);
     ImGui::SliderFloat("##opacity", &selLayer->opacity, 0.1f, 1.0f, "Op %.2f");
+    if (selLoaded && selLoaded->data.kind == RgProductData::Kind::TimeHeightGrid) {
+      ImGui::Spacing();
+      ImGui::Separator();
+      ImGui::Checkbox("Chart##thg_cp", &pane->timeHeight.showChart);
+      if (pane->timeHeight.showChart) {
+        ImGui::Checkbox("Full##thg_cp", &pane->timeHeight.fullPaneMode);
+        ImGui::Checkbox("Cursor##thg_cp", &pane->timeHeight.showSubTimeLine);
+        ImGui::Checkbox("Sync Sub##thg_cp", &pane->timeHeight.syncSubTime);
+        if (ImGui::IsItemHovered()) {
+          ImGui::SetTooltip("When enabled, moving the Subtime bar or clicking the chart syncs Simtime and other products to the selected subtime.");
+        }
+      }
+      if (ImGui::Button("Center##thg_cp", ImVec2(-1.0f, 0.0f))) {
+        centerCameraOnProduct(*pane, *selLayer);
+        syncOtherCameras(*pane);
+      }
+      if (ImGui::Button("Export...##thg_cp", ImVec2(-1.0f, 0.0f))) {
+        ImGui::OpenPopup("##thg_cp_export_menu");
+      }
+      if (ImGui::BeginPopup("##thg_cp_export_menu")) {
+        const bool canExportPng = pane->timeHeight.lastChartNoToolbarRect.valid();
+        if (ImGui::MenuItem("Chart Screenshot (PNG)...", nullptr, false, canExportPng)) {
+          openTimeHeightPngExportModal(*pane);
+        }
+        if (ImGui::MenuItem("Python / Matplotlib Figure (.py)...")) {
+          openTimeHeightPythonExportModal(*pane);
+        }
+        ImGui::EndPopup();
+      }
+    }
+    if (selLoaded && selLoaded->data.kind == RgProductData::Kind::DataTable) {
+      ImGui::Spacing();
+      ImGui::Separator();
+      ImGui::Checkbox("Table##dt_cp", &pane->dataTable.showTable);
+      if (pane->dataTable.showTable) {
+        ImGui::Checkbox("Full##dt_cp", &pane->dataTable.fullPaneMode);
+        ImGui::Checkbox("Tracks##dt_cp", &pane->dataTable.showTracks);
+        ImGui::Checkbox("Trend##dt_cp", &pane->dataTable.showTrendChart);
+      }
+      if (ImGui::Button("Center##dt_cp", ImVec2(-1.0f, 0.0f))) {
+        centerCameraOnProduct(*pane, *selLayer);
+        syncOtherCameras(*pane);
+      }
+      if (ImGui::Button("CSV##dt_cp", ImVec2(-1.0f, 0.0f))) {
+        exportDataTableCsv(*pane, *selLoaded, *selLayer);
+      }
+    }
   }
   ImGui::EndChild();
 
@@ -402,6 +469,107 @@ void wg_App::drawProductsTab(DisplayPane* pane)
       }
     }
 
+    const RgTimeHeightData* thPtr = (selIsTHG && selLoaded) ? selLoaded->data.timeHeight.get() : nullptr;
+    int thCur = 0;
+    int pendingFileDir = 0;
+    if (thPtr) {
+      const int thCount = static_cast<int>(thPtr->numTimes);
+      thCur = static_cast<int>(thPtr->clampTimeIndex(selLayer->subTimeIdx));
+      int thStride = std::max(1, selLayer->subTimeStride);
+
+      const float rowW = ImGui::GetContentRegionAvail().x;
+      const float stepLabelW = ImGui::CalcTextSize("Step").x + st.ItemInnerSpacing.x;
+      const float stepComboW = std::max(54.0f * myUiMetrics.textScale, ImGui::CalcTextSize("5x").x + 28.0f * myUiMetrics.textScale);
+      const float subLabelW = ImGui::CalcTextSize("Subtime").x + st.ItemInnerSpacing.x;
+      const float fileBtnW = std::max(28.0f * myUiMetrics.textScale, ImGui::GetFrameHeight() + 6.0f);
+      const float sliderW = std::max(70.0f, rowW - subLabelW - fileBtnW * 2.0f - stepLabelW - stepComboW - st.ItemSpacing.x * 4.0f);
+
+      int pendingSubIdx = -1;
+
+      ImGui::AlignTextToFramePadding();
+      ImGui::TextUnformatted("Subtime");
+      ImGui::SameLine(0.0f, st.ItemInnerSpacing.x);
+
+      ImGui::BeginDisabled(!nav.prevTime.valid);
+      if (ImGui::Button("|<##thg_file_prev", ImVec2(fileBtnW, 0.0f))) {
+        pendingFileDir = -1;
+      }
+      ImGui::EndDisabled();
+      if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+        if (nav.prevTime.valid) {
+          ImGui::SetTooltip("Jump to previous TimeHeightGrid file: %s",
+                            wg_DataManager::formatTimeFull(nav.prevTime.entry.time).c_str());
+        } else {
+          ImGui::SetTooltip("Previous TimeHeightGrid file (None)");
+        }
+      }
+
+      ImGui::SameLine();
+      char subFmt[96];
+      std::snprintf(subFmt, sizeof(subFmt), "%d/%d (%s)",
+                    thCur + 1, thCount,
+                    thPtr->formatSubTimeLabel(thCur, pane->timeHeight.relativeTimeAxis).c_str());
+      int editIdx = thCur;
+      ImGui::SetNextItemWidth(sliderW);
+      if (ImGui::SliderInt("##thg_subtime", &editIdx, 0, std::max(0, thCount - 1), subFmt)) {
+        pendingSubIdx = editIdx;
+      }
+      if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("Drag or Ctrl+Click to choose a subtime inside this TimeHeightGrid file");
+      }
+
+      ImGui::SameLine();
+      ImGui::BeginDisabled(!nav.nextTime.valid);
+      if (ImGui::Button(">|##thg_file_next", ImVec2(fileBtnW, 0.0f))) {
+        pendingFileDir = 1;
+      }
+      ImGui::EndDisabled();
+      if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+        if (nav.nextTime.valid) {
+          ImGui::SetTooltip("Jump to next TimeHeightGrid file: %s",
+                            wg_DataManager::formatTimeFull(nav.nextTime.entry.time).c_str());
+        } else {
+          ImGui::SetTooltip("Next TimeHeightGrid file (None)");
+        }
+      }
+
+      ImGui::SameLine();
+      ImGui::AlignTextToFramePadding();
+      ImGui::TextUnformatted("Step");
+      ImGui::SameLine(0.0f, st.ItemInnerSpacing.x);
+      static const int kThStrideVals[] = { 1, 2, 3, 5 };
+      static const char* kThStrideLabels[] = { "1x", "2x", "3x", "5x" };
+      int strideChoice = 0;
+      for (int si = 0; si < 4; ++si) {
+        if (thStride == kThStrideVals[si]) { strideChoice = si; break; }
+      }
+      ImGui::SetNextItemWidth(stepComboW);
+      if (ImGui::Combo("##thg_step", &strideChoice, kThStrideLabels, 4)) {
+        selLayer->subTimeStride = kThStrideVals[strideChoice];
+      }
+      if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("Subsample step when clicking Prev/Next or pressing [ / ]");
+      }
+
+      if (pendingSubIdx >= 0) {
+        setLayerSubTimeIndex(*pane, pane->selectedProductIdx, pendingSubIdx,
+                             pane->timeHeight.syncSubTime, true);
+        thCur = static_cast<int>(thPtr->clampTimeIndex(selLayer->subTimeIdx));
+      } else if (pendingFileDir < 0 && nav.prevTime.valid) {
+        gotoTimeHeightFile(*pane, pane->selectedProductIdx, nav.prevTime.entry,
+                           SubTimeSnapMode::Nearest, nav.prevTime.entry.time);
+        nav = myData.computeNavInfo(selLayer->sourceName, selLayer->productName,
+                                    selLayer->subtype, selLayer->currentTime);
+      } else if (pendingFileDir > 0 && nav.nextTime.valid) {
+        gotoTimeHeightFile(*pane, pane->selectedProductIdx, nav.nextTime.entry,
+                           SubTimeSnapMode::Nearest, nav.nextTime.entry.time);
+        nav = myData.computeNavInfo(selLayer->sourceName, selLayer->productName,
+                                    selLayer->subtype, selLayer->currentTime);
+      }
+    }
+
+    const TimeHeightStepInfo thStep = thPtr ? computeTimeHeightStepInfo(*selLayer, nav) : TimeHeightStepInfo{};
+
     const float availH = ImGui::GetContentRegionAvail().y;
     const float fitBtnH = std::floor((availH - st.CellPadding.y * 8.0f) / 4.0f);
     const float btnH = std::max(myUiMetrics.frameH, std::min(myUiMetrics.navBtnH, fitBtnH));
@@ -499,23 +667,43 @@ void wg_App::drawProductsTab(DisplayPane* pane)
       // Row 2: [prevTime] | [Sync / Synced] | [nextTime] | [latestTime]
       ImGui::TableNextRow();
       ImGui::TableSetColumnIndex(0);
-      std::string prevTText = nav.prevTime.valid ? wg_DataManager::formatTimeHMS(nav.prevTime.entry.time) : "None";
-      std::string prevTTip = nav.prevTime.valid
-        ? ("Previous time: " + wg_DataManager::formatTimeFull(nav.prevTime.entry.time))
-        : "Previous time (None)";
-      if (drawNavIconButton("##pt", myIcons, IconId::ProdNavLeft, prevTText.c_str(), btnSz,
-                            nav.prevTime.valid, navIconSz, prevTTip.c_str()) &&
-          nav.prevTime.valid) {
-        gotoRecord(*pane, pane->selectedProductIdx, nav.prevTime.entry, NavKind::Time);
+      if (thStep.active) {
+        std::string prevTText = thStep.canPrev ? wg_DataManager::formatTimeHMS(thStep.prevDisplayTime) : "None";
+        std::string prevTTip;
+        if (!thStep.canPrev) {
+          prevTTip = "Previous time (None)";
+        } else if (thStep.prevIsFileRollover) {
+          prevTTip = "Previous file: " + wg_DataManager::formatTimeFull(thStep.prevDisplayTime);
+        } else {
+          prevTTip = "Previous subtime (-" + std::to_string(thStep.stride) + "x): " +
+                     wg_DataManager::formatTimeFull(thStep.prevDisplayTime);
+        }
+        if (drawNavIconButton("##pt", myIcons, IconId::ProdNavLeft, prevTText.c_str(), btnSz,
+                              thStep.canPrev, navIconSz, prevTTip.c_str()) &&
+            thStep.canPrev) {
+          stepSelectedLayerTime(*pane, -1);
+        }
+      } else {
+        std::string prevTText = nav.prevTime.valid ? wg_DataManager::formatTimeHMS(nav.prevTime.entry.time) : "None";
+        std::string prevTTip = nav.prevTime.valid
+          ? ("Previous time: " + wg_DataManager::formatTimeFull(nav.prevTime.entry.time))
+          : "Previous time (None)";
+        if (drawNavIconButton("##pt", myIcons, IconId::ProdNavLeft, prevTText.c_str(), btnSz,
+                              nav.prevTime.valid, navIconSz, prevTTip.c_str()) &&
+            nav.prevTime.valid) {
+          gotoRecord(*pane, pane->selectedProductIdx, nav.prevTime.entry, NavKind::Time);
+        }
       }
 
       ImGui::TableSetColumnIndex(1);
-      const bool canSync = (selLayer->currentTime != paneSimTime);
+      const RgTime layerSyncTime = thStep.active ? thStep.curSubTime : selLayer->currentTime;
+      const bool canSync = (layerSyncTime != paneSimTime);
       std::string curTText = canSync
-        ? wg_DataManager::formatTimeHMS(selLayer->currentTime)
+        ? wg_DataManager::formatTimeHMS(layerSyncTime)
         : std::string("Synced");
       std::string syncTip = canSync
-        ? ("Sync display Simtime to " + wg_DataManager::formatTimeFull(selLayer->currentTime))
+        ? ((thStep.active ? "Sync display Simtime to subtime " : "Sync display Simtime to ") +
+           wg_DataManager::formatTimeFull(layerSyncTime))
         : "Synced to display Simtime";
       ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_TitleBgActive));
       if (drawNavIconButton("##ct", myIcons, IconId::ProdNavSync, curTText.c_str(), btnSz,
@@ -526,24 +714,53 @@ void wg_App::drawProductsTab(DisplayPane* pane)
       ImGui::PopStyleColor();
 
       ImGui::TableSetColumnIndex(2);
-      std::string nextTText = nav.nextTime.valid ? wg_DataManager::formatTimeHMS(nav.nextTime.entry.time) : "None";
-      std::string nextTTip = nav.nextTime.valid
-        ? ("Next time: " + wg_DataManager::formatTimeFull(nav.nextTime.entry.time))
-        : "Next time (None)";
-      if (drawNavIconButton("##nt", myIcons, IconId::ProdNavRight, nextTText.c_str(), btnSz,
-                            nav.nextTime.valid, navIconSz, nextTTip.c_str(), true) &&
-          nav.nextTime.valid) {
-        gotoRecord(*pane, pane->selectedProductIdx, nav.nextTime.entry, NavKind::Time);
+      if (thStep.active) {
+        std::string nextTText = thStep.canNext ? wg_DataManager::formatTimeHMS(thStep.nextDisplayTime) : "None";
+        std::string nextTTip;
+        if (!thStep.canNext) {
+          nextTTip = "Next time (None)";
+        } else if (thStep.nextIsFileRollover) {
+          nextTTip = "Next file: " + wg_DataManager::formatTimeFull(thStep.nextDisplayTime);
+        } else {
+          nextTTip = "Next subtime (+" + std::to_string(thStep.stride) + "x): " +
+                     wg_DataManager::formatTimeFull(thStep.nextDisplayTime);
+        }
+        if (drawNavIconButton("##nt", myIcons, IconId::ProdNavRight, nextTText.c_str(), btnSz,
+                              thStep.canNext, navIconSz, nextTTip.c_str(), true) &&
+            thStep.canNext) {
+          stepSelectedLayerTime(*pane, 1);
+        }
+      } else {
+        std::string nextTText = nav.nextTime.valid ? wg_DataManager::formatTimeHMS(nav.nextTime.entry.time) : "None";
+        std::string nextTTip = nav.nextTime.valid
+          ? ("Next time: " + wg_DataManager::formatTimeFull(nav.nextTime.entry.time))
+          : "Next time (None)";
+        if (drawNavIconButton("##nt", myIcons, IconId::ProdNavRight, nextTText.c_str(), btnSz,
+                              nav.nextTime.valid, navIconSz, nextTTip.c_str(), true) &&
+            nav.nextTime.valid) {
+          gotoRecord(*pane, pane->selectedProductIdx, nav.nextTime.entry, NavKind::Time);
+        }
       }
 
       ImGui::TableSetColumnIndex(3);
-      std::string latTText = nav.latestTime.valid ? wg_DataManager::formatTimeHMS(nav.latestTime.entry.time) : "None";
-      std::string latTTip = nav.latestTime.valid
-        ? ("Latest time: " + wg_DataManager::formatTimeFull(nav.latestTime.entry.time))
-        : "Already at latest time";
-      if (drawGreenBtn("##lt", IconId::ProdNavLatest, latTText.c_str(),
-                       nav.latestTime.valid, false, btnSz, latTTip.c_str())) {
-        gotoRecord(*pane, pane->selectedProductIdx, nav.latestTime.entry, NavKind::Time);
+      if (thStep.active) {
+        std::string latTText = thStep.canLatest ? wg_DataManager::formatTimeHMS(thStep.latestDisplayTime) : "None";
+        std::string latTTip = thStep.canLatest
+          ? ("Latest time: " + wg_DataManager::formatTimeFull(thStep.latestDisplayTime))
+          : "Already at latest time";
+        if (drawGreenBtn("##lt", IconId::ProdNavLatest, latTText.c_str(),
+                         thStep.canLatest, false, btnSz, latTTip.c_str())) {
+          stepSelectedLayerTime(*pane, 999);
+        }
+      } else {
+        std::string latTText = nav.latestTime.valid ? wg_DataManager::formatTimeHMS(nav.latestTime.entry.time) : "None";
+        std::string latTTip = nav.latestTime.valid
+          ? ("Latest time: " + wg_DataManager::formatTimeFull(nav.latestTime.entry.time))
+          : "Already at latest time";
+        if (drawGreenBtn("##lt", IconId::ProdNavLatest, latTText.c_str(),
+                         nav.latestTime.valid, false, btnSz, latTTip.c_str())) {
+          gotoRecord(*pane, pane->selectedProductIdx, nav.latestTime.entry, NavKind::Time);
+        }
       }
 
       // Row 3: [JumpTo] | [prevSubtype] | [ ] | [latestPrevSubtype]
@@ -1373,9 +1590,41 @@ void wg_App::drawFeaturesToolsSubTab(DisplayPane& pane)
         pane.tableTrackerOpacity = std::clamp(pane.tableTrackerOpacity, 0.1f, 1.0f);
       }
 
+      ImGui::SetNextItemWidth(ctrlW);
+      if (ImGui::SliderFloat("Font Scale##table2d_fs", &pane.table2D.fontScale, 0.65f, 2.0f, "%.2fx")) {
+        pane.table2D.fontScale = std::clamp(pane.table2D.fontScale, 0.65f, 2.0f);
+      }
+      sameLineIfFits(chkW("Paper Light"));
+      ImGui::Checkbox("Paper Light##table2d_light", &pane.table2D.lightTheme);
+      sameLineIfFits(btnW("Export..."));
+      if (ImGui::Button("Export...##vw_table2d_export")) {
+        ImGui::OpenPopup("##table2d_cp_export_menu");
+      }
+      if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("Export the 2D table as CSV, scaled PNG screenshot, or Python/Matplotlib figure.");
+      }
+      if (ImGui::BeginPopup("##table2d_cp_export_menu")) {
+        const LoadedProduct* tblProd = findPaneTableProduct(pane, nullptr);
+        size_t tRows = 0, tCols = 0;
+        if (tblProd && tblProd->data.isValid() && tblProd->colorMap) {
+          productGridDimensions(tblProd->data, tRows, tCols);
+        }
+        const bool canExportTable = (tRows > 0 && tCols > 0);
+        if (ImGui::MenuItem("Export as CSV (.csv)...", nullptr, false, canExportTable)) {
+          openTable2DCsvExportModal(pane);
+        }
+        if (ImGui::MenuItem("Table Screenshot (PNG)...", nullptr, false, canExportTable)) {
+          openTable2DPngExportModal(pane);
+        }
+        if (ImGui::MenuItem("Python / Matplotlib Figure (.py)...", nullptr, false, canExportTable)) {
+          openTable2DPythonExportModal(pane);
+        }
+        ImGui::EndPopup();
+      }
+
       ImGui::Spacing();
       ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
-      ImGui::TextWrapped("Displays numeric grid values alongside the map. Drag the divider to resize, or click the top-left table badge (MSE/PIN/CAM) to cycle mode.");
+      ImGui::TextWrapped("Displays numeric grid values alongside the map. Drag the divider to resize, use the table toolbar (A-/A+, Light/Dark, Export...), or right-click the table.");
       ImGui::PopStyleColor();
       break;
     }
@@ -1568,6 +1817,13 @@ void wg_App::drawFeaturesToolsSubTab(DisplayPane& pane)
       if (ImGui::Checkbox("Chart Panel##vw_iso_chart", &iso.showChartPanel) && iso.showChartPanel) {
         iso.markAllChartProjectDirty();
         iso.floorDirty = true;
+      }
+      sameLineIfFits(chkW("Full"));
+      ImGui::BeginDisabled(!iso.showChartPanel);
+      ImGui::Checkbox("Full##vw_iso_full", &iso.fullPaneMode);
+      ImGui::EndDisabled();
+      if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+        ImGui::SetTooltip("Expand the 3D isosurface chart across the full pane, hiding the 3D globe.");
       }
       sameLineIfFits(chkW("3D World"));
       if (ImGui::Checkbox("3D World##vw_iso_world", &iso.showWorldIso) && iso.showWorldIso) {

@@ -199,6 +199,7 @@ void wg_App::setLayerRecord(ProductLayer& layer, const RecordEntry& target)
   layer.subtype = target.subtype;
   layer.hasRecord = !target.product.empty();
   layer.pendingCenterCamera = false;
+  layer.lastSubTimeProductGen = 0;
   if (layer.hasRecord) {
     if (const LoadedProduct* lp = myData.requestProduct(layer.sourceName, layer.currentRecord)) {
       layer.expiryInterval = lp->expiryInterval;
@@ -211,6 +212,9 @@ void wg_App::setLayerRecord(ProductLayer& layer, const RecordEntry& target)
           layer.targetHeightKm = lp->data.heightGrid->heightsKm[k];
           layer.hasTargetHeightKm = true;
         }
+      } else if (lp->data.kind == RgProductData::Kind::TimeHeightGrid &&
+                 lp->data.timeHeight && lp->data.timeHeight->valid()) {
+        syncLayerSubTimeToLoaded(layer, lp);
       }
     }
   }
@@ -278,9 +282,22 @@ bool wg_App::shouldProductShow(const DisplayPane& pane, size_t idx) const
   // 4. Simulation time window: too new (future) or expired past expiryInterval
   const RgTime sim = effectivePaneSimTime(pane);
   if (sim.getSecondsSinceEpoch() > 0 && pl.currentTime.getSecondsSinceEpoch() > 0) {
-    if (pl.currentTime > sim) return false;
-    const RgTimeDuration timeBehind = sim - pl.currentTime;
-    if (timeBehind > pl.expiryInterval) return false;
+    const LoadedProduct* lp = myData.getCachedProduct(pl.sourceName, pl.currentRecord);
+    if (lp && lp->data.kind == RgProductData::Kind::TimeHeightGrid &&
+        lp->data.timeHeight && lp->data.timeHeight->valid()) {
+      const auto& th = *lp->data.timeHeight;
+      const RgTime firstT = th.timeAt(0);
+      const RgTime lastT = th.timeAt(static_cast<int>(th.numTimes) - 1);
+      const RgTime winStart = (pl.currentTime < firstT) ? pl.currentTime : firstT;
+      const RgTime winEnd = (pl.currentTime > lastT) ? pl.currentTime : lastT;
+      if (sim < winStart) return false;
+      const RgTimeDuration timeBehind = sim - winEnd;
+      if (timeBehind > pl.expiryInterval) return false;
+    } else {
+      if (pl.currentTime > sim) return false;
+      const RgTimeDuration timeBehind = sim - pl.currentTime;
+      if (timeBehind > pl.expiryInterval) return false;
+    }
   }
 
   return true;
@@ -294,7 +311,13 @@ void wg_App::gotoRecord(DisplayPane& pane, int layerIdx, const RecordEntry& targ
   pane.simTime = target.time;
   pane.hasSimTime = true;
 
-  setLayerRecord(pane.products[layerIdx], target);
+  auto& leadLayer = pane.products[layerIdx];
+  leadLayer.subTimeSnapMode = SubTimeSnapMode::Nearest;
+  leadLayer.pendingSyncSubTimeOnLoad = false;
+  leadLayer.targetSubTime = target.time;
+  leadLayer.hasTargetSubTime = true;
+  leadLayer.lastSubTimeProductGen = 0;
+  setLayerRecord(leadLayer, target);
 
   const std::string reqSource = pane.products[layerIdx].sourceName;
   const std::string reqSub = pane.products[layerIdx].subtype;
@@ -313,6 +336,12 @@ void wg_App::gotoRecord(DisplayPane& pane, int layerIdx, const RecordEntry& targ
       }
     }
 
+    other.subTimeSnapMode = SubTimeSnapMode::Nearest;
+    other.pendingSyncSubTimeOnLoad = false;
+    other.targetSubTime = pane.simTime;
+    other.hasTargetSubTime = true;
+    other.lastSubTimeProductGen = 0;
+
     RecordEntry syncedRec;
     const std::string catKey = other.subtype.empty() ? "default" : other.subtype;
     if (myData.findMostCurrentRecordAt(other.sourceName, other.productName, catKey, pane.simTime, syncedRec)) {
@@ -323,6 +352,8 @@ void wg_App::gotoRecord(DisplayPane& pane, int layerIdx, const RecordEntry& targ
       if (!times.empty()) {
         setLayerRecord(other, times.front());
       }
+    } else if (other.hasRecord) {
+      syncLayerSubTimeToLoaded(other, myData.getCachedProduct(other.sourceName, other.currentRecord));
     }
   }
 
@@ -339,6 +370,46 @@ void wg_App::stepSelectedLayerTime(DisplayPane& pane, int dir)
   if (pane.selectedProductIdx < 0 || pane.selectedProductIdx >= static_cast<int>(pane.products.size())) return;
   auto& layer = pane.products[pane.selectedProductIdx];
   NavInfo nav = myData.computeNavInfo(layer.sourceName, layer.productName, layer.subtype, layer.currentTime);
+
+  if (layer.hasRecord) {
+    if (const LoadedProduct* lp = myData.requestProduct(layer.sourceName, layer.currentRecord)) {
+      if (lp->data.kind == RgProductData::Kind::TimeHeightGrid &&
+          lp->data.timeHeight && lp->data.timeHeight->valid()) {
+        syncLayerSubTimeToLoaded(layer, lp);
+        const auto& th = *lp->data.timeHeight;
+        const int count = static_cast<int>(th.numTimes);
+        const int cur = static_cast<int>(th.clampTimeIndex(layer.subTimeIdx));
+        const int stride = std::max(1, layer.subTimeStride);
+        const RgTime curT = th.timeAt(cur);
+        const bool syncOthers = pane.timeHeight.syncSubTime;
+
+        if (dir < 0) {
+          if (cur > 0) {
+            setLayerSubTimeIndex(pane, pane.selectedProductIdx, std::max(0, cur - stride), syncOthers, true);
+          } else if (nav.prevTime.valid) {
+            gotoTimeHeightFile(pane, pane.selectedProductIdx, nav.prevTime.entry,
+                               SubTimeSnapMode::LastBeforeOrEnd, curT);
+          }
+        } else if (dir == 1) {
+          if (cur + 1 < count) {
+            setLayerSubTimeIndex(pane, pane.selectedProductIdx, std::min(count - 1, cur + stride), syncOthers, true);
+          } else if (nav.nextTime.valid) {
+            gotoTimeHeightFile(pane, pane.selectedProductIdx, nav.nextTime.entry,
+                               SubTimeSnapMode::FirstAfterOrStart, curT);
+          }
+        } else if (dir > 1) {
+          if (nav.latestTime.valid && nav.latestTime.entry.time != layer.currentTime) {
+            gotoTimeHeightFile(pane, pane.selectedProductIdx, nav.latestTime.entry,
+                               SubTimeSnapMode::End, nav.latestTime.entry.time);
+          } else if (cur + 1 < count) {
+            setLayerSubTimeIndex(pane, pane.selectedProductIdx, count - 1, syncOthers, true);
+          }
+        }
+        return;
+      }
+    }
+  }
+
   if (dir < 0 && nav.prevTime.valid) {
     gotoRecord(pane, pane.selectedProductIdx, nav.prevTime.entry, NavKind::Time);
   } else if (dir == 1 && nav.nextTime.valid) {
@@ -397,8 +468,18 @@ void wg_App::syncPaneToSelectedLayer(DisplayPane& pane)
   if (pane.selectedProductIdx < 0 || pane.selectedProductIdx >= static_cast<int>(pane.products.size())) {
     return;
   }
-  const auto& selLayer = pane.products[pane.selectedProductIdx];
+  auto& selLayer = pane.products[pane.selectedProductIdx];
   if (!selLayer.hasRecord) return;
+
+  if (const LoadedProduct* lp = myData.requestProduct(selLayer.sourceName, selLayer.currentRecord)) {
+    if (lp->data.kind == RgProductData::Kind::TimeHeightGrid &&
+        lp->data.timeHeight && lp->data.timeHeight->valid()) {
+      syncLayerSubTimeToLoaded(selLayer, lp);
+      const int clamped = static_cast<int>(lp->data.timeHeight->clampTimeIndex(selLayer.subTimeIdx));
+      setLayerSubTimeIndex(pane, pane.selectedProductIdx, clamped, true, true);
+      return;
+    }
+  }
 
   gotoRecord(pane, pane.selectedProductIdx, selLayer.currentRecord, NavKind::Time);
 }
@@ -421,6 +502,36 @@ void wg_App::centerCameraOnProduct(DisplayPane& pane, ProductLayer& layer)
   if (lp->data.kind == RgProductData::Kind::Radial && lp->data.radial) {
     const auto& loc = lp->data.radial->radarLocation;
     pane.camera.goToLocation(loc.lonDeg, loc.latDeg, 500.0, 0.0, 0.0);
+  } else if (lp->data.kind == RgProductData::Kind::TimeHeightGrid && lp->data.timeHeight) {
+    const auto& loc = lp->data.timeHeight->location;
+    pane.camera.goToLocation(loc.lonDeg, loc.latDeg, 400.0, 0.0, 0.0);
+  } else if (lp->data.kind == RgProductData::Kind::DataTable && lp->data.dataTable) {
+    const auto& tab = *lp->data.dataTable;
+    bool haveBounds = false;
+    double minLat = 0.0, maxLat = 0.0, minLon = 0.0, maxLon = 0.0;
+    for (size_t r = 0; r < tab.numRows; ++r) {
+      double lat = 0.0, lon = 0.0, ht = 0.0;
+      if (!tab.rowLatLonHeight(r, lat, lon, ht)) continue;
+      if (!haveBounds) {
+        minLat = maxLat = lat;
+        minLon = maxLon = lon;
+        haveBounds = true;
+      } else {
+        minLat = std::min(minLat, lat);
+        maxLat = std::max(maxLat, lat);
+        minLon = std::min(minLon, lon);
+        maxLon = std::max(maxLon, lon);
+      }
+    }
+    if (haveBounds) {
+      const double latC = 0.5 * (minLat + maxLat);
+      const double lonC = 0.5 * (minLon + maxLon);
+      const double spanKm = std::max((maxLat - minLat) * 111.2,
+                                     (maxLon - minLon) * 111.2 * std::max(0.2, std::cos(degToRad(latC))));
+      pane.camera.goToLocation(lonC, latC, std::clamp(spanKm * 1.45, 180.0, 4000.0), 0.0, 0.0);
+    } else {
+      pane.camera.goToLocation(tab.origin.lonDeg, tab.origin.latDeg, 400.0, 0.0, 0.0);
+    }
   } else if (const RgGridData* llg = lp->data.activeGrid(layer.heightLayerIdx)) {
     const double latNW = llg->origin.latDeg;
     const double lonNW = llg->origin.lonDeg;
@@ -465,6 +576,7 @@ void wg_App::retirePaneSliceResources(DisplayPane& pane)
   myRenderer.retireSliceGPU(pane.slice.vsliceGpu);
   myRenderer.retireSliceGPU(pane.slice.cappiGpu);
   myRenderer.retireIsoGPU(pane.isoGpu);
+  myRenderer.retireTimeHeightGPU(pane.timeHeightGpu);
   pane.iso.clearMeshes();
   pane.slice.volume.reset();
   pane.slice.clearBuffers();
@@ -756,6 +868,178 @@ void wg_App::setLayerHeightIndex(DisplayPane& pane, int layerIdx, int newHeightI
   }
 }
 
+void wg_App::syncLayerSubTimeToLoaded(ProductLayer& layer, const LoadedProduct* lp) const
+{
+  if (!lp || lp->data.kind != RgProductData::Kind::TimeHeightGrid ||
+      !lp->data.timeHeight || !lp->data.timeHeight->valid()) {
+    return;
+  }
+  const auto& th = *lp->data.timeHeight;
+  if (layer.lastSubTimeProductGen == lp->generationId) {
+    layer.subTimeIdx = static_cast<int>(th.clampTimeIndex(layer.subTimeIdx));
+    return;
+  }
+  switch (layer.subTimeSnapMode) {
+    case SubTimeSnapMode::End:
+      layer.subTimeIdx = static_cast<int>(th.numTimes) - 1;
+      break;
+    case SubTimeSnapMode::FirstAfterOrStart:
+      layer.subTimeIdx = layer.hasTargetSubTime ? th.firstTimeIndexAfter(layer.targetSubTime) : 0;
+      break;
+    case SubTimeSnapMode::LastBeforeOrEnd:
+      layer.subTimeIdx = layer.hasTargetSubTime ? th.lastTimeIndexBefore(layer.targetSubTime)
+                                                : (static_cast<int>(th.numTimes) - 1);
+      break;
+    case SubTimeSnapMode::Nearest:
+    default:
+      layer.subTimeIdx = layer.hasTargetSubTime ? th.nearestTimeIndexForTime(layer.targetSubTime)
+                                                : static_cast<int>(th.clampTimeIndex(layer.subTimeIdx));
+      break;
+  }
+  layer.targetSubTime = th.timeAt(layer.subTimeIdx);
+  layer.hasTargetSubTime = true;
+  layer.subTimeSnapMode = SubTimeSnapMode::Nearest;
+  layer.lastSubTimeProductGen = lp->generationId;
+}
+
+TimeHeightStepInfo wg_App::computeTimeHeightStepInfo(const ProductLayer& layer, const NavInfo& nav) const
+{
+  TimeHeightStepInfo info;
+  if (!layer.hasRecord) return info;
+  const LoadedProduct* lp = myData.getCachedProduct(layer.sourceName, layer.currentRecord);
+  if (!lp || lp->data.kind != RgProductData::Kind::TimeHeightGrid ||
+      !lp->data.timeHeight || !lp->data.timeHeight->valid()) {
+    return info;
+  }
+  const auto& th = *lp->data.timeHeight;
+  info.active = true;
+  info.count = static_cast<int>(th.numTimes);
+  info.curIdx = static_cast<int>(th.clampTimeIndex(layer.subTimeIdx));
+  info.stride = std::max(1, layer.subTimeStride);
+  info.curSubTime = th.timeAt(info.curIdx);
+
+  if (info.curIdx > 0) {
+    info.canPrev = true;
+    info.prevIsFileRollover = false;
+    info.prevDisplayTime = th.timeAt(std::max(0, info.curIdx - info.stride));
+  } else if (nav.prevTime.valid) {
+    info.canPrev = true;
+    info.prevIsFileRollover = true;
+    info.prevDisplayTime = nav.prevTime.entry.time;
+    if (const LoadedProduct* plp = myData.getCachedProduct(layer.sourceName, nav.prevTime.entry);
+        plp && plp->data.kind == RgProductData::Kind::TimeHeightGrid &&
+        plp->data.timeHeight && plp->data.timeHeight->valid()) {
+      const auto& pth = *plp->data.timeHeight;
+      info.prevDisplayTime = pth.timeAt(pth.lastTimeIndexBefore(info.curSubTime));
+    }
+  }
+
+  if (info.curIdx + 1 < info.count) {
+    info.canNext = true;
+    info.nextIsFileRollover = false;
+    info.nextDisplayTime = th.timeAt(std::min(info.count - 1, info.curIdx + info.stride));
+  } else if (nav.nextTime.valid) {
+    info.canNext = true;
+    info.nextIsFileRollover = true;
+    info.nextDisplayTime = nav.nextTime.entry.time;
+    if (const LoadedProduct* nlp = myData.getCachedProduct(layer.sourceName, nav.nextTime.entry);
+        nlp && nlp->data.kind == RgProductData::Kind::TimeHeightGrid &&
+        nlp->data.timeHeight && nlp->data.timeHeight->valid()) {
+      const auto& nth = *nlp->data.timeHeight;
+      info.nextDisplayTime = nth.timeAt(nth.firstTimeIndexAfter(info.curSubTime));
+    }
+  }
+
+  if (nav.latestTime.valid && nav.latestTime.entry.time != layer.currentTime) {
+    info.canLatest = true;
+    info.latestIsFileJump = true;
+    info.latestDisplayTime = nav.latestTime.entry.time;
+    if (const LoadedProduct* llp = myData.getCachedProduct(layer.sourceName, nav.latestTime.entry);
+        llp && llp->data.kind == RgProductData::Kind::TimeHeightGrid &&
+        llp->data.timeHeight && llp->data.timeHeight->valid()) {
+      const auto& lth = *llp->data.timeHeight;
+      info.latestDisplayTime = lth.timeAt(static_cast<int>(lth.numTimes) - 1);
+    }
+  } else if (info.curIdx + 1 < info.count) {
+    info.canLatest = true;
+    info.latestIsFileJump = false;
+    info.latestDisplayTime = th.timeAt(info.count - 1);
+  }
+
+  return info;
+}
+
+void wg_App::gotoTimeHeightFile(DisplayPane& pane, int layerIdx, const RecordEntry& targetRec,
+                                SubTimeSnapMode snapMode, const RgTime& refTime)
+{
+  if (layerIdx < 0 || layerIdx >= static_cast<int>(pane.products.size())) return;
+  if (targetRec.product.empty()) return;
+
+  auto& layer = pane.products[layerIdx];
+  layer.subTimeSnapMode = snapMode;
+  layer.targetSubTime = refTime;
+  layer.hasTargetSubTime = true;
+  layer.lastSubTimeProductGen = 0;
+  layer.pendingSyncSubTimeOnLoad = true;
+  setLayerRecord(layer, targetRec);
+
+  if (const LoadedProduct* lp = myData.requestProduct(layer.sourceName, layer.currentRecord);
+      lp && lp->data.kind == RgProductData::Kind::TimeHeightGrid &&
+      lp->data.timeHeight && lp->data.timeHeight->valid()) {
+    syncLayerSubTimeToLoaded(layer, lp);
+    layer.pendingSyncSubTimeOnLoad = false;
+    setLayerSubTimeIndex(pane, layerIdx, layer.subTimeIdx, pane.timeHeight.syncSubTime, true);
+  } else {
+    pane.simTime = targetRec.time;
+    pane.hasSimTime = true;
+  }
+}
+
+void wg_App::setLayerSubTimeIndex(DisplayPane& pane, int layerIdx, int newSubIdx,
+                                  bool syncOtherProducts, bool propagateToGroup)
+{
+  if (layerIdx < 0 || layerIdx >= static_cast<int>(pane.products.size())) return;
+  auto& target = pane.products[layerIdx];
+  if (!target.hasRecord) return;
+  const LoadedProduct* lp = myData.requestProduct(target.sourceName, target.currentRecord);
+  if (!lp || lp->data.kind != RgProductData::Kind::TimeHeightGrid ||
+      !lp->data.timeHeight || !lp->data.timeHeight->valid()) {
+    return;
+  }
+  const auto& th = *lp->data.timeHeight;
+  const size_t clamped = th.clampTimeIndex(newSubIdx);
+  const RgTime subT = th.timeAt(static_cast<int>(clamped));
+  target.subTimeIdx = static_cast<int>(clamped);
+  target.targetSubTime = subT;
+  target.hasTargetSubTime = true;
+  target.lastSubTimeProductGen = lp->generationId;
+
+  if (syncOtherProducts) {
+    pane.simTime = subT;
+    pane.hasSimTime = true;
+
+    for (size_t i = 0; i < pane.products.size(); ++i) {
+      if (static_cast<int>(i) == layerIdx) continue;
+      auto& other = pane.products[i];
+      other.targetSubTime = subT;
+      other.hasTargetSubTime = true;
+      other.lastSubTimeProductGen = 0;
+
+      RecordEntry syncedRec;
+      const std::string catKey = other.subtype.empty() ? "default" : other.subtype;
+      if (myData.findMostCurrentRecordAt(other.sourceName, other.productName, catKey, subT, syncedRec)) {
+        setLayerRecord(other, syncedRec);
+      } else if (other.hasRecord) {
+        syncLayerSubTimeToLoaded(other, myData.getCachedProduct(other.sourceName, other.currentRecord));
+      }
+    }
+
+    if (propagateToGroup && pane.syncGroup >= 0) {
+      syncGroupTime(pane);
+    }
+  }
+}
+
 void wg_App::syncGroupHeightLayer(const DisplayPane& sourcePane, double heightKm, const std::string& sourceName)
 {
   if (sourcePane.syncGroup < 0 || sourcePane.syncGroup >= kNumSyncGroups) return;
@@ -824,6 +1108,16 @@ SliceSupportStatus wg_App::evaluateProductSliceSupport(const ProductLayer& layer
       return SliceSupportStatus::Supported;
     }
     outDetail = "Vertical Slice unavailable for 2D grid " + myData.getShortName(layer.productName);
+    return SliceSupportStatus::Unsupported;
+  }
+
+  if (lp->data.kind == RgProductData::Kind::TimeHeightGrid) {
+    outDetail = "TimeHeightGrid is a 2D Time-Height profile (use the Time-Height chart).";
+    return SliceSupportStatus::Unsupported;
+  }
+
+  if (lp->data.kind == RgProductData::Kind::DataTable) {
+    outDetail = "DataTable is a tabular geo-feature product (use the Data Table view).";
     return SliceSupportStatus::Unsupported;
   }
 
@@ -1110,8 +1404,6 @@ void wg_App::setPaneSyncGroup(DisplayPane& pane, int groupId)
       default:
         break;
     }
-    pane.showColorKey = other.showColorKey;
-    pane.showReadout = other.showReadout;
     if (sg.syncTime && other.hasSimTime) {
       setPaneSimTime(pane, other.simTime, false);
     }
@@ -1122,12 +1414,6 @@ void wg_App::setPaneSyncGroup(DisplayPane& pane, int groupId)
 void wg_App::setPaneShowReadout(DisplayPane& pane, bool enabled)
 {
   pane.showReadout = enabled;
-  if (pane.syncGroup < 0) return;
-  for (auto& p : myPanes) {
-    if (p.syncGroup == pane.syncGroup) {
-      p.showReadout = enabled;
-    }
-  }
 }
 
 void wg_App::setPaneSimTime(DisplayPane& pane, const RgTime& targetTime, bool propagateToGroup)
@@ -1137,6 +1423,11 @@ void wg_App::setPaneSimTime(DisplayPane& pane, const RgTime& targetTime, bool pr
 
   for (size_t i = 0; i < pane.products.size(); ++i) {
     auto& pl = pane.products[i];
+    pl.subTimeSnapMode = SubTimeSnapMode::Nearest;
+    pl.pendingSyncSubTimeOnLoad = false;
+    pl.targetSubTime = targetTime;
+    pl.hasTargetSubTime = true;
+    pl.lastSubTimeProductGen = 0;
     RecordEntry rec;
     const std::string catKey = pl.subtype.empty() ? "default" : pl.subtype;
     if (myData.findMostCurrentRecordAt(pl.sourceName, pl.productName, catKey, targetTime, rec)) {
@@ -1146,6 +1437,8 @@ void wg_App::setPaneSimTime(DisplayPane& pane, const RgTime& targetTime, bool pr
       if (!times.empty()) {
         setLayerRecord(pl, times.front());
       }
+    } else {
+      syncLayerSubTimeToLoaded(pl, myData.getCachedProduct(pl.sourceName, pl.currentRecord));
     }
   }
 

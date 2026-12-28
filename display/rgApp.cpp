@@ -1867,6 +1867,338 @@ bool wg_App::executeIsoPythonExport(const DisplayPane& pane, const std::string& 
   return true;
 }
 
+std::string wg_App::calcDefaultTimeHeightExportPath(const DisplayPane& pane, const char* ext) const
+{
+  const ProductLayer* thLayer = nullptr;
+  const LoadedProduct* thLoaded = const_cast<wg_App*>(this)->findPaneTimeHeightProduct(pane, &thLayer);
+  std::string prodStr = "timeheight";
+  std::string timeStr;
+  if (thLayer) {
+    prodStr = thLayer->sourceName + "_" + thLayer->productName;
+    if (thLoaded && thLoaded->data.timeHeight && thLoaded->data.timeHeight->baseTime.getSecondsSinceEpoch() > 0) {
+      timeStr = wg_DataManager::formatTimeFile(thLoaded->data.timeHeight->baseTime);
+    } else if (thLayer->currentTime.getSecondsSinceEpoch() > 0) {
+      timeStr = wg_DataManager::formatTimeFile(thLayer->currentTime);
+    }
+  }
+  if (timeStr.empty()) {
+    timeStr = wg_DataManager::formatTimeFile(effectivePaneSimTime(pane));
+  }
+  prodStr = sanitizeToken(prodStr);
+  const std::string winStr = sanitizeToken(pane.title.empty() ? "win" : pane.title);
+  const std::string extStr = (ext && *ext) ? ext : "png";
+  return myPlatform.resolveNextSnapshotPath(
+    mySnapshotPrefs.directory, "timeheight-%p-%t-%c." + extStr,
+    winStr, timeStr, prodStr, "timeheight");
+}
+
+void wg_App::openTimeHeightPngExportModal(const DisplayPane& pane)
+{
+  myToolPngTarget = ToolPngTarget::TimeHeight;
+  myVSlicePngPaneId = pane.id;
+  const std::string defPath = calcDefaultTimeHeightExportPath(pane, "png");
+  std::snprintf(myVSlicePngPathBuf, sizeof(myVSlicePngPathBuf), "%s", defPath.c_str());
+  myVSlicePngError.clear();
+  myShowVSlicePngModal = true;
+}
+
+void wg_App::openTimeHeightPythonExportModal(const DisplayPane& pane)
+{
+  myTimeHeightPyPaneId = pane.id;
+  const std::string defPath = calcDefaultTimeHeightExportPath(pane, "py");
+  std::snprintf(myTimeHeightPyPathBuf, sizeof(myTimeHeightPyPathBuf), "%s", defPath.c_str());
+  myTimeHeightPyOpts.theme = pane.timeHeight.lightTheme ? 0 : 1;
+  myTimeHeightPyOpts.englishUnits = myReadoutPrefs.englishUnits;
+  myTimeHeightPyOpts.relativeTimeAxis = pane.timeHeight.relativeTimeAxis;
+  myTimeHeightPyOpts.linearInterp = pane.timeHeight.linearInterp;
+  myTimeHeightPyOpts.maskTimeGaps = pane.timeHeight.maskTimeGaps;
+  myTimeHeightPyOpts.includeGrid = pane.timeHeight.showGrid;
+  myTimeHeightPyError.clear();
+  myShowTimeHeightPyModal = true;
+}
+
+bool wg_App::executeTimeHeightPythonExport(const DisplayPane& pane, const std::string& path,
+                                           std::string& outError)
+{
+  outError.clear();
+  if (path.empty()) {
+    outError = "Filename cannot be empty.";
+    return false;
+  }
+
+  const ProductLayer* thLayer = nullptr;
+  const LoadedProduct* thLoaded = findPaneTimeHeightProduct(pane, &thLayer);
+  if (!thLoaded || !thLayer || !thLoaded->data.timeHeight || !thLoaded->data.timeHeight->valid()) {
+    outError = "No valid TimeHeightGrid data is loaded for export.";
+    return false;
+  }
+
+  TimeHeightPythonExportMeta meta;
+  meta.sourceName = thLayer->sourceName;
+  meta.productName = thLayer->productName;
+  meta.displayProductName = myData.getShortName(thLayer->productName);
+  meta.subtype = thLayer->subtype;
+  meta.timestampUtc = thLoaded->data.timeHeight->baseTime.formatUTC("%Y-%m-%d %H:%M:%S UTC");
+  meta.units = (thLoaded->colorMap && !thLoaded->colorMap->unit.empty())
+                 ? thLoaded->colorMap->unit
+                 : thLoaded->units;
+  meta.colormapName = thLoaded->colorMapName;
+  meta.hasZoomBounds = pane.timeHeight.hasViewBounds;
+  meta.viewTMin = pane.timeHeight.viewTMin;
+  meta.viewTMax = pane.timeHeight.viewTMax;
+  meta.viewHMin = pane.timeHeight.viewHMin;
+  meta.viewHMax = pane.timeHeight.viewHMax;
+
+  std::string base = path;
+  const size_t slash = base.find_last_of("/\\");
+  if (slash != std::string::npos) base = base.substr(slash + 1);
+  if (base.size() > 3 && base.compare(base.size() - 3, 3, ".py") == 0) {
+    base.resize(base.size() - 3);
+  }
+  meta.suggestedFigureStem = base.empty() ? "timeheight_figure" : base;
+
+  myTimeHeightPyOpts.customTitle = myTimeHeightPyTitleBuf;
+
+  std::string script;
+  if (!generateTimeHeightPythonScript(*thLoaded, meta, myTimeHeightPyOpts, script, outError)) {
+    return false;
+  }
+
+  if (!myPlatform.saveTextFile(path, script, "text/x-python;charset=utf-8")) {
+    outError = "Failed to write file: " + path;
+    myStatusMessage = outError;
+    myStatusIsError = true;
+    myStatusMessageTimer = 3.5f;
+    return false;
+  }
+
+  myStatusMessage = "Exported Time-Height Python script to " + path;
+  myStatusIsError = false;
+  myStatusMessageTimer = 3.5f;
+  return true;
+}
+
+std::string wg_App::calcDefaultTrendExportPath(const DisplayPane& pane, const char* ext) const
+{
+  const ProductLayer* dtLayer = nullptr;
+  const LoadedProduct* dtLoaded = const_cast<wg_App*>(this)->findPaneDataTableProduct(pane, &dtLayer);
+  std::string prodStr = "trend";
+  std::string timeStr;
+  if (dtLayer) {
+    prodStr = dtLayer->sourceName + "_" + dtLayer->productName;
+    if (!pane.dataTable.selectedCellId.empty()) {
+      prodStr += "_" + pane.dataTable.selectedCellId;
+    }
+    if (dtLoaded && dtLoaded->data.dataTable && dtLoaded->data.dataTable->time.getSecondsSinceEpoch() > 0) {
+      timeStr = wg_DataManager::formatTimeFile(dtLoaded->data.dataTable->time);
+    } else if (dtLayer->currentTime.getSecondsSinceEpoch() > 0) {
+      timeStr = wg_DataManager::formatTimeFile(dtLayer->currentTime);
+    }
+  }
+  if (timeStr.empty()) {
+    timeStr = wg_DataManager::formatTimeFile(effectivePaneSimTime(pane));
+  }
+  prodStr = sanitizeToken(prodStr);
+  const std::string winStr = sanitizeToken(pane.title.empty() ? "win" : pane.title);
+  const std::string extStr = (ext && *ext) ? ext : "png";
+  return myPlatform.resolveNextSnapshotPath(
+    mySnapshotPrefs.directory, "trend-%p-%t-%c." + extStr,
+    winStr, timeStr, prodStr, "trend");
+}
+
+void wg_App::openDataTableTrendPngExportModal(const DisplayPane& pane)
+{
+  myToolPngTarget = ToolPngTarget::DataTableTrend;
+  myVSlicePngPaneId = pane.id;
+  const std::string defPath = calcDefaultTrendExportPath(pane, "png");
+  std::snprintf(myVSlicePngPathBuf, sizeof(myVSlicePngPathBuf), "%s", defPath.c_str());
+  myVSlicePngError.clear();
+  myShowVSlicePngModal = true;
+}
+
+void wg_App::openDataTableTrendPythonExportModal(const DisplayPane& pane)
+{
+  myTrendPyPaneId = pane.id;
+  const std::string defPath = calcDefaultTrendExportPath(pane, "py");
+  std::snprintf(myTrendPyPathBuf, sizeof(myTrendPyPathBuf), "%s", defPath.c_str());
+  myTrendPyOpts.theme = pane.dataTable.trendLightTheme ? 0 : 1;
+  myTrendPyOpts.includeGrid = pane.dataTable.trendShowGrid;
+  myTrendPyError.clear();
+  myShowTrendPyModal = true;
+}
+
+bool wg_App::executeDataTableTrendPythonExport(const DisplayPane& pane, const std::string& path,
+                                               std::string& outError)
+{
+  outError.clear();
+  if (path.empty()) {
+    outError = "Filename cannot be empty.";
+    return false;
+  }
+
+  const ProductLayer* dtLayer = nullptr;
+  const LoadedProduct* dtLoaded = findPaneDataTableProduct(pane, &dtLayer);
+  if (!dtLoaded || !dtLayer || !dtLoaded->data.dataTable) {
+    outError = "No valid DataTable is loaded for trend export.";
+    return false;
+  }
+
+  DataTableTrendSeries series;
+  if (!buildDataTableCellTrend(pane, *dtLoaded, *dtLayer, series) || series.samples.empty()) {
+    outError = "No trend samples are available for the selected cell.";
+    return false;
+  }
+
+  DataTableTrendPythonExportMeta meta;
+  meta.sourceName = dtLayer->sourceName;
+  meta.productName = dtLayer->productName;
+  meta.displayProductName = myData.getShortName(dtLayer->productName);
+  meta.subtype = dtLayer->subtype;
+  meta.timestampUtc = dtLayer->currentTime.formatUTC("%Y-%m-%d %H:%M:%S UTC");
+
+  std::string base = path;
+  const size_t slash = base.find_last_of("/\\");
+  if (slash != std::string::npos) base = base.substr(slash + 1);
+  if (base.size() > 3 && base.compare(base.size() - 3, 3, ".py") == 0) {
+    base.resize(base.size() - 3);
+  }
+  meta.suggestedFigureStem = base.empty() ? "trend_figure" : base;
+
+  myTrendPyOpts.customTitle = myTrendPyTitleBuf;
+
+  std::string script;
+  if (!generateDataTableTrendPythonScript(series, meta, myTrendPyOpts, script, outError)) {
+    return false;
+  }
+
+  if (!myPlatform.saveTextFile(path, script, "text/x-python;charset=utf-8")) {
+    outError = "Failed to write file: " + path;
+    myStatusMessage = outError;
+    myStatusIsError = true;
+    myStatusMessageTimer = 3.5f;
+    return false;
+  }
+
+  myStatusMessage = "Exported Cell Trend Python script to " + path;
+  myStatusIsError = false;
+  myStatusMessageTimer = 3.5f;
+  return true;
+}
+
+void wg_App::openTable2DCsvExportModal(const DisplayPane& pane)
+{
+  myTable2DCsvPaneId = pane.id;
+  const std::string defPath = calcDefaultToolExportPath(pane, "table2d", "csv");
+  std::snprintf(myTable2DCsvPathBuf, sizeof(myTable2DCsvPathBuf), "%s", defPath.c_str());
+  myTable2DCsvError.clear();
+  myShowTable2DCsvModal = true;
+}
+
+void wg_App::openTable2DPngExportModal(const DisplayPane& pane)
+{
+  myTable2DPngPaneId = pane.id;
+  const std::string defPath = calcDefaultToolExportPath(pane, "table2d", "png");
+  std::snprintf(myTable2DPngPathBuf, sizeof(myTable2DPngPathBuf), "%s", defPath.c_str());
+  myTable2DPngOpts.fontScale = std::clamp(pane.table2D.fontScale, 0.60f, 2.50f);
+  myTable2DPngOpts.lightTheme = pane.table2D.lightTheme;
+  myTable2DPngError.clear();
+  myShowTable2DPngModal = true;
+}
+
+void wg_App::openTable2DPythonExportModal(const DisplayPane& pane)
+{
+  myTable2DPyPaneId = pane.id;
+  const std::string defPath = calcDefaultToolExportPath(pane, "table2d", "py");
+  std::snprintf(myTable2DPyPathBuf, sizeof(myTable2DPyPathBuf), "%s", defPath.c_str());
+  myTable2DPyOpts.theme = pane.table2D.lightTheme ? 0 : 1;
+  myTable2DPyOpts.englishUnits = myReadoutPrefs.englishUnits;
+  myTable2DPyError.clear();
+  myShowTable2DPyModal = true;
+}
+
+bool wg_App::executeTable2DPythonExport(const DisplayPane& pane, const std::string& path,
+                                        std::string& outError)
+{
+  outError.clear();
+  if (path.empty()) {
+    outError = "Filename cannot be empty.";
+    return false;
+  }
+
+  const ProductLayer* layer = nullptr;
+  const LoadedProduct* loaded = findPaneTableProduct(pane, &layer);
+  if (!loaded || !loaded->data.isValid()) {
+    outError = "No valid 2D table product is loaded.";
+    return false;
+  }
+
+  size_t numRows = 0, numCols = 0;
+  productGridDimensions(loaded->data, numRows, numCols);
+  if (numRows == 0 || numCols == 0) {
+    outError = "Active product has no 2D grid data.";
+    return false;
+  }
+
+  size_t r0 = 0, r1 = 0, c0 = 0, c1 = 0;
+  resolveTable2DWindow(pane.table2D, numRows, numCols,
+                       myTable2DPyOpts.regionMode,
+                       myTable2DPyOpts.centerRows,
+                       myTable2DPyOpts.centerCols,
+                       r0, r1, c0, c1);
+
+  Table2DPythonExportMeta meta;
+  if (layer) {
+    meta.sourceName = layer->sourceName;
+    meta.productName = layer->productName;
+    meta.displayProductName = myData.getShortName(layer->productName);
+    meta.subtype = layer->subtype;
+    if (layer->currentTime.getSecondsSinceEpoch() > 0) {
+      meta.timestampUtc = layer->currentTime.formatUTC("%Y-%m-%d %H:%M:%S UTC");
+    }
+    meta.heightLayerIdx = layer->heightLayerIdx;
+  } else {
+    meta.displayProductName = "2D Table";
+  }
+  meta.units = loaded->units;
+  meta.colormapName = loaded->colorMapName;
+  meta.firstRow = r0;
+  meta.lastRowPlus1 = r1;
+  meta.firstCol = c0;
+  meta.lastColPlus1 = c1;
+  meta.hasTrackedCell = pane.table2D.hasTrackedCell;
+  meta.trackedRow = pane.table2D.trackedRow;
+  meta.trackedCol = pane.table2D.trackedCol;
+  meta.trackMode = static_cast<int>(pane.table2D.trackMode);
+
+  std::string base = path;
+  const size_t slash = base.find_last_of("/\\");
+  if (slash != std::string::npos) base = base.substr(slash + 1);
+  if (base.size() > 3 && base.compare(base.size() - 3, 3, ".py") == 0) {
+    base.resize(base.size() - 3);
+  }
+  meta.suggestedFigureStem = base.empty() ? "table2d_figure" : base;
+
+  myTable2DPyOpts.customTitle = myTable2DPyTitleBuf;
+
+  std::string script;
+  if (!generateTable2DPythonScript(*loaded, meta, myTable2DPyOpts, script, outError)) {
+    return false;
+  }
+
+  if (!myPlatform.saveTextFile(path, script, "text/x-python;charset=utf-8")) {
+    outError = "Failed to write file: " + path;
+    myStatusMessage = outError;
+    myStatusIsError = true;
+    myStatusMessageTimer = 3.5f;
+    return false;
+  }
+
+  myStatusMessage = "Exported 2D Table Python script to " + path;
+  myStatusIsError = false;
+  myStatusMessageTimer = 3.5f;
+  return true;
+}
+
 void wg_App::openVSlicePythonExportModal(const DisplayPane& pane)
 {
   myVSlicePyPaneId = pane.id;
@@ -2019,6 +2351,72 @@ void wg_App::processPendingSnapshot(int fbW, int fbH, float dpiScale)
         return;
       }
       rx0 = vr.x0; ry0 = vr.y0; rx1 = vr.x1; ry1 = vr.y1;
+      break;
+    }
+    case SnapshotRegion::TimeHeightChartNoToolbar: {
+      const SliceRect2f& rc = targetPane->timeHeight.lastChartNoToolbarRect;
+      if (!rc.valid()) {
+        myStatusMessage = "Failed to capture Time-Height: chart panel is not visible.";
+        myStatusIsError = true;
+        myStatusMessageTimer = 3.5f;
+        return;
+      }
+      rx0 = rc.x0; ry0 = rc.y0; rx1 = rc.x1; ry1 = rc.y1;
+      break;
+    }
+    case SnapshotRegion::TimeHeightPanelFull: {
+      const SliceRect2f& vr = targetPane->timeHeight.lastViewRect;
+      if (!vr.valid()) {
+        myStatusMessage = "Failed to capture Time-Height: chart panel is not visible.";
+        myStatusIsError = true;
+        myStatusMessageTimer = 3.5f;
+        return;
+      }
+      rx0 = vr.x0; ry0 = vr.y0; rx1 = vr.x1; ry1 = vr.y1;
+      break;
+    }
+    case SnapshotRegion::TimeHeightDataOnly: {
+      const SliceRect2f& dr = targetPane->timeHeight.lastDataRect;
+      if (!dr.valid()) {
+        myStatusMessage = "Failed to capture Time-Height: data area is not visible.";
+        myStatusIsError = true;
+        myStatusMessageTimer = 3.5f;
+        return;
+      }
+      rx0 = dr.x0; ry0 = dr.y0; rx1 = dr.x1; ry1 = dr.y1;
+      break;
+    }
+    case SnapshotRegion::DataTableTrendNoToolbar: {
+      const SliceRect2f& rc = targetPane->dataTable.lastTrendNoToolbarRect;
+      if (!rc.valid()) {
+        myStatusMessage = "Failed to capture Trend: trend chart is not visible.";
+        myStatusIsError = true;
+        myStatusMessageTimer = 3.5f;
+        return;
+      }
+      rx0 = rc.x0; ry0 = rc.y0; rx1 = rc.x1; ry1 = rc.y1;
+      break;
+    }
+    case SnapshotRegion::DataTableTrendFull: {
+      const SliceRect2f& vr = targetPane->dataTable.lastTrendViewRect;
+      if (!vr.valid()) {
+        myStatusMessage = "Failed to capture Trend: trend chart is not visible.";
+        myStatusIsError = true;
+        myStatusMessageTimer = 3.5f;
+        return;
+      }
+      rx0 = vr.x0; ry0 = vr.y0; rx1 = vr.x1; ry1 = vr.y1;
+      break;
+    }
+    case SnapshotRegion::DataTableTrendPlotOnly: {
+      const SliceRect2f& dr = targetPane->dataTable.lastTrendPlotRect;
+      if (!dr.valid()) {
+        myStatusMessage = "Failed to capture Trend: plot area is not visible.";
+        myStatusIsError = true;
+        myStatusMessageTimer = 3.5f;
+        return;
+      }
+      rx0 = dr.x0; ry0 = dr.y0; rx1 = dr.x1; ry1 = dr.y1;
       break;
     }
     case SnapshotRegion::FullPane:
@@ -2203,6 +2601,74 @@ void wg_App::update(double dtSec, double rawDtSec)
       continue;
     }
     auto& pl = pane.products[pane.selectedProductIdx];
+
+    if (pl.hasRecord) {
+      if (const LoadedProduct* thLp = myData.requestProduct(pl.sourceName, pl.currentRecord);
+          thLp && thLp->data.kind == RgProductData::Kind::TimeHeightGrid &&
+          thLp->data.timeHeight && thLp->data.timeHeight->valid() &&
+          thLp->data.timeHeight->numTimes >= 2) {
+        syncLayerSubTimeToLoaded(pl, thLp);
+        const auto& th = *thLp->data.timeHeight;
+        const int nTimes = static_cast<int>(th.numTimes);
+        const int stride = std::max(1, pl.subTimeStride);
+        std::vector<int> subIndices;
+        subIndices.reserve(static_cast<size_t>((nTimes + stride - 1) / stride + 1));
+        for (int i = 0; i < nTimes; i += stride) {
+          subIndices.push_back(i);
+        }
+        if (subIndices.empty() || subIndices.back() != nTimes - 1) {
+          subIndices.push_back(nTimes - 1);
+        }
+
+        const int curSub = static_cast<int>(th.clampTimeIndex(pl.subTimeIdx));
+        const int n = static_cast<int>(subIndices.size());
+        if (pane.loopFrameIndex < 0 || pane.loopFrameIndex >= n ||
+            subIndices[pane.loopFrameIndex] != curSub) {
+          int bestIdx = 0;
+          int bestDiff = std::abs(subIndices[0] - curSub);
+          for (int i = 1; i < n; ++i) {
+            const int d = std::abs(subIndices[i] - curSub);
+            if (d < bestDiff) {
+              bestDiff = d;
+              bestIdx = i;
+            }
+          }
+          pane.loopFrameIndex = bestIdx;
+        }
+
+        double waitSec = static_cast<double>(std::clamp(myLoopPrefs.millisecPerFrame, 50, 3000)) / 1000.0;
+        if (pane.loopFrameIndex == 0) {
+          waitSec += static_cast<double>(std::clamp(myLoopPrefs.firstDwellSec, 0, 25));
+        }
+        if (pane.loopFrameIndex == n - 1) {
+          waitSec += static_cast<double>(std::clamp(myLoopPrefs.endDwellSec, 0, 25));
+        }
+
+        pane.loopAccumSec += dtSec;
+        if (pane.loopAccumSec >= waitSec) {
+          pane.loopAccumSec = 0.0;
+          if (myLoopPrefs.type == 1) {
+            int nextIdx = pane.loopFrameIndex + pane.loopDirection;
+            if (nextIdx >= n) {
+              pane.loopDirection = -1;
+              nextIdx = std::max(0, n - 2);
+            } else if (nextIdx < 0) {
+              pane.loopDirection = 1;
+              nextIdx = std::min(n - 1, 1);
+            }
+            pane.loopFrameIndex = nextIdx;
+          } else {
+            pane.loopDirection = 1;
+            pane.loopFrameIndex = (pane.loopFrameIndex + 1) % n;
+          }
+          setLayerSubTimeIndex(pane, pane.selectedProductIdx,
+                               subIndices[pane.loopFrameIndex],
+                               pane.timeHeight.syncSubTime, true);
+        }
+        continue;
+      }
+    }
+
     const auto allTimes = myData.getTimesForSubtype(pl.sourceName, pl.productName, pl.subtype);
     if (allTimes.size() < 2) {
       pane.looping = false;
@@ -2278,9 +2744,33 @@ void wg_App::update(double dtSec, double rawDtSec)
 
 void wg_App::renderOffscreenPanes()
 {
+  // Sync Time-Height textures before any render pass begins
   for (auto& pane : myPanes) {
     if (!pane.open) continue;
-    if (pane.fbo.width <= 0 || pane.fbo.height <= 0) continue;
+    if (pane.timeHeight.rasterGen != pane.timeHeightGpu.uploadedGen &&
+        pane.timeHeight.texW > 0 && pane.timeHeight.texH > 0) {
+      myRenderer.syncTimeHeightGPU(pane.timeHeightGpu,
+                                   pane.timeHeight.texW,
+                                   pane.timeHeight.texH,
+                                   pane.timeHeight.rgba,
+                                   pane.timeHeight.rasterGen);
+    }
+  }
+
+  for (auto& pane : myPanes) {
+    if (!pane.open) continue;
+    const ProductLayer* thLayerOff = nullptr;
+    const LoadedProduct* thLoadedOff = findPaneTimeHeightProduct(pane, &thLayerOff);
+    const ProductLayer* dtLayerOff = nullptr;
+    const LoadedProduct* dtLoadedOff = findPaneDataTableProduct(pane, &dtLayerOff);
+    const bool skipWorldRender = (thLoadedOff != nullptr && pane.timeHeight.showChart &&
+                                  pane.timeHeight.fullPaneMode) ||
+                                 (dtLoadedOff != nullptr && pane.dataTable.showTable &&
+                                  pane.dataTable.fullPaneMode);
+    const bool isoFullPane = (pane.iso.enabled && pane.iso.showChartPanel &&
+                              pane.iso.fullPaneMode);
+    if (skipWorldRender) continue;
+    if (!isoFullPane && (pane.fbo.width <= 0 || pane.fbo.height <= 0)) continue;
 
     RenderPaneParams rp;
     rp.width = pane.fbo.width;
@@ -2437,7 +2927,9 @@ void wg_App::renderOffscreenPanes()
       }
     }
 
-    myRenderer.renderPane(pane.fbo, rp);
+    if (!isoFullPane) {
+      myRenderer.renderPane(pane.fbo, rp);
+    }
 
     // Secondary VSlice views (3D CAPPI Tracking View + optional flat PPI View)
     if (sliceSupported && pane.iso.enabled && pane.iso.showChartPanel &&

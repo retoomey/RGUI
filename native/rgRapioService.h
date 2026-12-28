@@ -14,9 +14,11 @@
 namespace rapio
 {
 class ColorMap;
+class DataTable;
 class LatLonGrid;
 class LatLonHeightGrid;
 class RadialSet;
+class TimeHeightGrid;
 } // namespace rapio
 
 namespace w2sdl
@@ -96,6 +98,8 @@ public:
   static std::shared_ptr<RgRadialData> convertRadialSet(const rapio::RadialSet& rs);
   static std::shared_ptr<RgGridData> convertLatLonGrid(const rapio::LatLonGrid& llg);
   static std::shared_ptr<RgHeightGridData> convertLatLonHeightGrid(const rapio::LatLonHeightGrid& llhg);
+  static std::shared_ptr<RgTimeHeightData> convertTimeHeightGrid(const rapio::TimeHeightGrid& thg);
+  static std::shared_ptr<RgDataTableData> convertDataTable(const rapio::DataTable& dt);
 
 private:
   struct NativeSource

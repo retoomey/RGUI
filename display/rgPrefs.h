@@ -119,11 +119,11 @@ enum class CameraSyncMode : int
 
 struct SyncGroupPrefs
 {
-  int howToSyncCamera = 0; // syncgroup/groupNN/howToSyncCamera (0..4)
-  bool syncTime = false;   // syncgroup/groupNN/time
-  bool syncSubtype = false;// syncgroup/groupNN/subtype (same source)
+  int howToSyncCamera = 1; // syncgroup/groupNN/howToSyncCamera (0=None, 1=Full, 2=LatLon, 3=Height, 4=LatLonHeight)
+  bool syncTime = true;    // syncgroup/groupNN/time
+  bool syncSubtype = true; // syncgroup/groupNN/subtype (same source)
   bool syncSources = false;// syncgroup/groupNN/sources (all sources)
-  bool syncVSlice = false; // syncgroup/groupNN/vslice
+  bool syncCursor = true;  // syncgroup/groupNN/cursor (hover readout & 2D table mouse tracking)
 };
 
 struct DisplayPrefs

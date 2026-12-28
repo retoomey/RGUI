@@ -1,4 +1,5 @@
 #include "rgVSliceExport.h"
+#include "rgPicking.h"
 
 #include <algorithm>
 #include <cmath>
@@ -1095,6 +1096,1218 @@ def main():
         plt.show()
     else:
         out_path = args.out if args.out else f"{DEFAULT_STEM}.{DEFAULT_FORMAT}"
+        ext = os.path.splitext(out_path)[1].lower()
+        save_kwargs = {"bbox_inches": "tight", "facecolor": fig.get_facecolor()}
+        if ext not in (".pdf", ".svg", ".eps", ".ps"):
+            save_kwargs["dpi"] = args.dpi
+        fig.savefig(out_path, **save_kwargs)
+        print(f"Saved {out_path}")
+
+
+if __name__ == "__main__":
+    main()
+)PY";
+
+  outScript = py.str();
+  return true;
+}
+
+bool generateTimeHeightPythonScript(const LoadedProduct& loaded,
+                                    const TimeHeightPythonExportMeta& meta,
+                                    const TimeHeightPythonExportOptions& opts,
+                                    std::string& outScript,
+                                    std::string& outError)
+{
+  outScript.clear();
+  outError.clear();
+
+  if (loaded.data.kind != RgProductData::Kind::TimeHeightGrid ||
+      !loaded.data.timeHeight || !loaded.data.timeHeight->valid()) {
+    outError = "No valid TimeHeightGrid data is loaded for export.";
+    return false;
+  }
+
+  const RgTimeHeightData& th = *loaded.data.timeHeight;
+  const size_t nt = th.numTimes;
+  const size_t nh = th.numHeights;
+  const double medianDtSec = th.medianTimeStepSec();
+
+  // Encode in shape (NUM_HEIGHTS, NUM_TIMES), origin='lower' (row 0 = lowest height)
+  std::vector<uint8_t> rawBytes;
+  rawBytes.reserve(nt * nh * 4u);
+  const float nanVal = std::numeric_limits<float>::quiet_NaN();
+  for (size_t hi = 0; hi < nh; ++hi) {
+    for (size_t ti = 0; ti < nt; ++ti) {
+      const double val = static_cast<double>(th.valueAt(ti, hi));
+      if (RgConstants::isMissing(val) || RgConstants::isUnavailable(val) ||
+          RgConstants::isRangeFolded(val) || !std::isfinite(val)) {
+        appendFloat32LE(rawBytes, nanVal);
+      } else {
+        const double dispVal = loaded.toColorMapValue(val);
+        appendFloat32LE(rawBytes, std::isfinite(dispVal) ? static_cast<float>(dispVal) : nanVal);
+      }
+    }
+  }
+  const std::string dataB64 = encodeBase64(rawBytes, 100);
+
+  const ExtractedColorMapData cmData = extractExportColorMapBins(loaded.colorMap.get());
+  const auto& validBins = cmData.validBins;
+
+  const float figW = std::clamp(opts.figWidthIn, 2.0f, 24.0f);
+  const float figH = std::clamp(opts.figHeightIn, 2.0f, 24.0f);
+  const int dpi = std::clamp(opts.dpi, 72, 1200);
+  const char* themeStr = (opts.theme == 1) ? "dark" : "light";
+  const char* fmtStr = "png";
+  switch (opts.defaultFormat) {
+    case 1: fmtStr = "pdf"; break;
+    case 2: fmtStr = "svg"; break;
+    case 3: fmtStr = "show"; break;
+    default: fmtStr = "png"; break;
+  }
+
+  const std::string figStem = meta.suggestedFigureStem.empty()
+                                ? std::string("timeheight_figure")
+                                : meta.suggestedFigureStem;
+  const std::string dispName = meta.displayProductName.empty()
+                                 ? meta.productName
+                                 : meta.displayProductName;
+
+  std::ostringstream py;
+  py.imbue(std::locale::classic());
+  py << std::setprecision(6);
+
+  py << "#!/usr/bin/env python3\n"
+     << "\"\"\"Self-contained RGUI Time-Height Profile figure script.\n"
+     << "\n"
+     << "Requires: numpy, matplotlib\n"
+     << "Usage:\n"
+     << "  python3 " << pyEscapeString(figStem) << ".py\n"
+     << "  python3 " << pyEscapeString(figStem) << ".py --linear --theme light --out figure.pdf\n"
+     << "  python3 " << pyEscapeString(figStem) << ".py --relative-time --no-mask-gaps --out fig.png\n"
+     << "  python3 " << pyEscapeString(figStem) << ".py --title-text \"(a) QVP Reflectivity\" --show\n"
+     << "\"\"\"\n\n"
+     << "import argparse\n"
+     << "import base64\n"
+     << "import copy\n"
+     << "from datetime import datetime, timezone\n"
+     << "import os\n\n"
+     << "import numpy as np\n"
+     << "import matplotlib.pyplot as plt\n"
+     << "import matplotlib.colors as mcolors\n"
+     << "import matplotlib.dates as mdates\n\n"
+     << "# ---------------------------------------------------------------------------\n"
+     << "# Profile metadata\n"
+     << "# ---------------------------------------------------------------------------\n"
+     << "SOURCE_NAME = \"" << pyEscapeString(meta.sourceName) << "\"\n"
+     << "PRODUCT_NAME = \"" << pyEscapeString(dispName) << "\"\n"
+     << "SUBTYPE = \"" << pyEscapeString(meta.subtype) << "\"\n"
+     << "TIMESTAMP_UTC = \"" << pyEscapeString(meta.timestampUtc) << "\"\n"
+     << "UNITS = \"" << pyEscapeString(meta.units) << "\"\n"
+     << "COLORMAP_NAME = \"" << pyEscapeString(meta.colormapName) << "\"\n\n"
+     << "STATION_LAT = " << std::fixed << std::setprecision(5) << th.location.latDeg << "\n"
+     << "STATION_LON = " << th.location.lonDeg << "\n"
+     << "STATION_HEIGHT_KM = " << std::setprecision(4) << th.location.heightKm << "\n"
+     << "BASE_EPOCH_SEC = " << th.baseTime.epochSec << "\n"
+     << "MEDIAN_DT_SEC = " << std::setprecision(3) << medianDtSec << "\n"
+     << "NUM_TIMES = " << nt << "\n"
+     << "NUM_HEIGHTS = " << nh << "\n\n";
+
+  // Zoom bounds tuple (seconds since baseTime, height in km)
+  if (meta.hasZoomBounds && meta.viewTMax > meta.viewTMin && meta.viewHMax > meta.viewHMin) {
+    py << std::setprecision(4)
+       << "ZOOM_BOUNDS = (" << meta.viewTMin << ", " << meta.viewTMax << ", "
+       << meta.viewHMin << ", " << meta.viewHMax << ")\n";
+  } else {
+    py << "ZOOM_BOUNDS = None\n";
+  }
+
+  py << "\n# Default plotting options\n"
+     << "FIG_SIZE = (" << std::setprecision(2) << figW << ", " << figH << ")\n"
+     << "DEFAULT_DPI = " << dpi << "\n"
+     << "DEFAULT_THEME = \"" << themeStr << "\"\n"
+     << "DEFAULT_FORMAT = \"" << fmtStr << "\"  # png, pdf, svg, or show\n"
+     << "DEFAULT_STEM = \"" << pyEscapeString(figStem) << "\"\n"
+     << "CUSTOM_TITLE = \"" << pyEscapeString(opts.customTitle) << "\"\n"
+     << "ENGLISH_UNITS = " << (opts.englishUnits ? "True" : "False") << "\n"
+     << "RELATIVE_TIME = " << (opts.relativeTimeAxis ? "True" : "False") << "\n"
+     << "LINEAR_INTERP = " << (opts.linearInterp ? "True" : "False") << "\n"
+     << "MASK_GAPS = " << (opts.maskTimeGaps ? "True" : "False") << "\n"
+     << "USE_ZOOM = " << ((opts.exportCurrentZoom && meta.hasZoomBounds) ? "True" : "False") << "\n"
+     << "INCLUDE_COLORBAR = " << (opts.includeColorbar ? "True" : "False") << "\n"
+     << "INCLUDE_GRID = " << (opts.includeGrid ? "True" : "False") << "\n"
+     << "INCLUDE_TITLE = " << (opts.includeMetadataTitle ? "True" : "False") << "\n"
+     << "INCLUDE_SUBTITLE = True\n"
+     << "USE_RGUI_COLORMAP = " << ((opts.useRguiColormap && !validBins.empty()) ? "True" : "False") << "\n\n";
+
+  // Coordinate arrays
+  py << std::defaultfloat << std::setprecision(6);
+  py << "TIME_OFFSETS_SEC = np.array([\n    ";
+  for (size_t i = 0; i < nt; ++i) {
+    if (i > 0) py << ((i % 10 == 0) ? ",\n    " : ", ");
+    py << th.timeOffsetsSec[i];
+  }
+  py << "\n], dtype=np.float64)\n\n";
+
+  py << "HEIGHTS_KM = np.array([\n    ";
+  for (size_t i = 0; i < nh; ++i) {
+    if (i > 0) py << ((i % 10 == 0) ? ",\n    " : ", ");
+    py << th.heightsKm[i];
+  }
+  py << "\n], dtype=np.float64)\n\n";
+
+  // Colormap bins
+  py << "# RGUI colormap bins: (lower, upper, is_linear, rgba_start, rgba_end)\n";
+  if (!validBins.empty()) {
+    py << "RGUI_COLORMAP_BINS = [\n";
+    for (const auto& b : validBins) {
+      py << "    (" << b.l << ", " << b.u << ", " << (b.isLinear ? "True" : "False") << ", "
+         << formatRgbaTuple(b.r, b.g, b.b, b.a) << ", "
+         << formatRgbaTuple(b.r2, b.g2, b.b2, b.a2) << "),\n";
+    }
+    py << "]\n"
+       << "VMIN = " << validBins.front().l << "\n"
+       << "VMAX = " << validBins.back().u << "\n"
+       << "UNDER_RGBA = " << (cmData.hasUnder ? formatRgbaTuple(cmData.underR, cmData.underG, cmData.underB, cmData.underA) : "None") << "\n"
+       << "OVER_RGBA = " << (cmData.hasOver ? formatRgbaTuple(cmData.overR, cmData.overG, cmData.overB, cmData.overA) : "None") << "\n\n";
+  } else {
+    py << "RGUI_COLORMAP_BINS = []\n"
+       << "VMIN = None\n"
+       << "VMAX = None\n"
+       << "UNDER_RGBA = None\n"
+       << "OVER_RGBA = None\n\n";
+  }
+
+  // Base64 float32 data
+  py << "# Little-endian float32 data, shape (NUM_HEIGHTS, NUM_TIMES), origin='lower' (NaN = missing)\n"
+     << "DATA_B64 = \"\"\"\n"
+     << dataB64
+     << "\n\"\"\"\n";
+
+  py << R"PY(
+def decode_time_height_data():
+    raw = base64.b64decode("".join(DATA_B64.split()))
+    return np.frombuffer(raw, dtype="<f4").reshape((NUM_HEIGHTS, NUM_TIMES)).copy()
+
+
+def build_rgui_colormap(n_colors=512):
+    if not RGUI_COLORMAP_BINS or VMIN is None or VMAX is None or VMAX <= VMIN:
+        return None, None
+    xs = np.linspace(VMIN, VMAX, n_colors)
+    lut = np.zeros((n_colors, 4), dtype=np.float64)
+    for i, x in enumerate(xs):
+        chosen = RGUI_COLORMAP_BINS[-1]
+        for b in RGUI_COLORMAP_BINS:
+            if x <= b[1]:
+                chosen = b
+                break
+        lo, hi, is_lin, c0, c1 = chosen
+        if is_lin and hi > lo:
+            w = float(np.clip((x - lo) / (hi - lo), 0.0, 1.0))
+            rgba = (1.0 - w) * np.array(c0, dtype=np.float64) + w * np.array(c1, dtype=np.float64)
+        else:
+            rgba = np.array(c0, dtype=np.float64)
+        lut[i] = np.clip(rgba / 255.0, 0.0, 1.0)
+    cmap = mcolors.ListedColormap(lut, name=COLORMAP_NAME or "rgui")
+    cmap.set_bad(color=(0.0, 0.0, 0.0, 0.0))
+    if UNDER_RGBA is not None:
+        cmap.set_under(color=tuple(c / 255.0 for c in UNDER_RGBA))
+    if OVER_RGBA is not None:
+        cmap.set_over(color=tuple(c / 255.0 for c in OVER_RGBA))
+    norm = mcolors.Normalize(vmin=VMIN, vmax=VMAX, clip=False)
+    return cmap, norm
+
+
+def compute_edges(coords, fallback_half):
+    """Build Voronoi midpoint cell edges of length len(coords) + 1."""
+    c = np.asarray(coords, dtype=np.float64)
+    n = c.size
+    if n == 0:
+        return np.array([], dtype=np.float64)
+    if n == 1:
+        return np.array([c[0] - fallback_half, c[0] + fallback_half], dtype=np.float64)
+    mids = 0.5 * (c[:-1] + c[1:])
+    first = c[0] - 0.5 * (c[1] - c[0])
+    last = c[-1] + 0.5 * (c[-1] - c[-2])
+    return np.concatenate(([first], mids, [last]))
+
+
+def split_time_segments(times_sec, mask_gaps):
+    """Split sorted time indices into contiguous segments across outage gaps."""
+    n = len(times_sec)
+    if n == 0:
+        return []
+    if not mask_gaps or n < 2:
+        return [slice(0, n)]
+    gap_sec = max(60.0, 2.5 * float(MEDIAN_DT_SEC))
+    segments = []
+    start = 0
+    for i in range(1, n):
+        if (times_sec[i] - times_sec[i - 1]) > gap_sec:
+            segments.append(slice(start, i))
+            start = i
+    segments.append(slice(start, n))
+    return segments
+
+
+def resample_segment_bilinear(seg_t, heights, seg_data, nx=None, ny=None):
+    """Vectorized sentinel-aware bilinear resampling (wSum >= 0.5) matching RGUI."""
+    nt_s = len(seg_t)
+    nh_s = len(heights)
+    if nt_s < 2 or nh_s < 2:
+        return None
+    if nx is None:
+        nx = max(120, min(600, nt_s * 12))
+    if ny is None:
+        ny = max(120, min(420, nh_s * 8))
+
+    tq = np.linspace(seg_t[0], seg_t[-1], nx)
+    hq = np.linspace(heights[0], heights[-1], ny)
+
+    it1 = np.clip(np.searchsorted(seg_t, tq, side="right"), 1, nt_s - 1)
+    it0 = it1 - 1
+    dt = np.maximum(seg_t[it1] - seg_t[it0], 1e-9)
+    ft = np.clip((tq - seg_t[it0]) / dt, 0.0, 1.0)[None, :]
+
+    ih1 = np.clip(np.searchsorted(heights, hq, side="right"), 1, nh_s - 1)
+    ih0 = ih1 - 1
+    dh = np.maximum(heights[ih1] - heights[ih0], 1e-9)
+    fh = np.clip((hq - heights[ih0]) / dh, 0.0, 1.0)[:, None]
+
+    v00 = seg_data[ih0[:, None], it0[None, :]]
+    v10 = seg_data[ih0[:, None], it1[None, :]]
+    v01 = seg_data[ih1[:, None], it0[None, :]]
+    v11 = seg_data[ih1[:, None], it1[None, :]]
+
+    w00 = (1.0 - ft) * (1.0 - fh)
+    w10 = ft * (1.0 - fh)
+    w01 = (1.0 - ft) * fh
+    w11 = ft * fh
+
+    g00 = np.isfinite(v00)
+    g10 = np.isfinite(v10)
+    g01 = np.isfinite(v01)
+    g11 = np.isfinite(v11)
+
+    wsum = (
+        np.where(g00, w00, 0.0)
+        + np.where(g10, w10, 0.0)
+        + np.where(g01, w01, 0.0)
+        + np.where(g11, w11, 0.0)
+    )
+    vsum = (
+        np.where(g00, w00 * np.nan_to_num(v00), 0.0)
+        + np.where(g10, w10 * np.nan_to_num(v10), 0.0)
+        + np.where(g01, w01 * np.nan_to_num(v01), 0.0)
+        + np.where(g11, w11 * np.nan_to_num(v11), 0.0)
+    )
+
+    out = np.full((ny, nx), np.nan, dtype=np.float64)
+    ok = wsum >= 0.5
+    out[ok] = vsum[ok] / wsum[ok]
+    return out
+
+
+def time_sec_to_x(t_sec, relative):
+    t_arr = np.asarray(t_sec, dtype=np.float64)
+    if relative:
+        return t_arr / 60.0
+    dt_vals = [datetime.fromtimestamp(BASE_EPOCH_SEC + float(s), timezone.utc) for s in t_arr.ravel()]
+    return np.asarray(mdates.date2num(dt_vals), dtype=np.float64).reshape(t_arr.shape)
+
+
+def _add_bool_arg(parser, name, default, help_text):
+    dest = name.replace("-", "_")
+    group = parser.add_mutually_exclusive_group(required=False)
+    group.add_argument(f"--{name}", dest=dest, action="store_true",
+                       help=f"{help_text} (default: {default})")
+    group.add_argument(f"--no-{name}", dest=dest, action="store_false",
+                       help=f"Disable: {help_text}")
+    parser.set_defaults(**{dest: default})
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Plot exported RGUI Time-Height profile.")
+    parser.add_argument("--out", default=None, help="Output filename (e.g. fig.png, fig.pdf, fig.svg)")
+    parser.add_argument("--dpi", type=int, default=DEFAULT_DPI, help="DPI for raster output")
+    parser.add_argument("--theme", choices=("light", "dark"), default=DEFAULT_THEME,
+                        help="Plot color theme")
+    parser.add_argument("--cmap", default=None, help="Override Matplotlib colormap name (e.g. viridis, turbo)")
+    parser.add_argument("--figsize", nargs=2, type=float, metavar=("W", "H"), default=None,
+                        help=f"Override figure size in inches (default: {FIG_SIZE[0]} {FIG_SIZE[1]})")
+    parser.add_argument("--title-text", default=None, help="Override main title text")
+    parser.add_argument("--subtitle-text", default=None, help="Override subtitle text")
+    parser.add_argument("--xlabel", default=None, help="Override X-axis label")
+    parser.add_argument("--ylabel", default=None, help="Override Y-axis label")
+    parser.add_argument("--cbar-label", default=None, help="Override colorbar label")
+
+    interp_grp = parser.add_mutually_exclusive_group(required=False)
+    interp_grp.add_argument("--linear", dest="linear", action="store_true",
+                            help="Use sentinel-aware bilinear interpolation")
+    interp_grp.add_argument("--cell", dest="linear", action="store_false",
+                            help="Use exact Voronoi midpoint cells (pcolormesh)")
+    parser.set_defaults(linear=LINEAR_INTERP)
+
+    time_grp = parser.add_mutually_exclusive_group(required=False)
+    time_grp.add_argument("--relative-time", dest="relative_time", action="store_true",
+                          help="Use +minutes relative to base time on X-axis")
+    time_grp.add_argument("--utc-time", dest="relative_time", action="store_false",
+                          help="Use UTC clock time on X-axis")
+    parser.set_defaults(relative_time=RELATIVE_TIME)
+
+    zoom_grp = parser.add_mutually_exclusive_group(required=False)
+    zoom_grp.add_argument("--zoom", dest="use_zoom", action="store_true",
+                          help="Crop plot limits to the exported RGUI zoom window")
+    zoom_grp.add_argument("--full-domain", dest="use_zoom", action="store_false",
+                          help="Show full Time-Height domain")
+    parser.set_defaults(use_zoom=USE_ZOOM)
+
+    _add_bool_arg(parser, "mask-gaps", MASK_GAPS, "Mask large time outage gaps")
+    _add_bool_arg(parser, "english-units", ENGLISH_UNITS, "Use kft instead of km on Y-axis")
+    _add_bool_arg(parser, "title", INCLUDE_TITLE, "Show title block")
+    _add_bool_arg(parser, "subtitle", INCLUDE_SUBTITLE, "Show station subtitle line")
+    _add_bool_arg(parser, "colorbar", INCLUDE_COLORBAR, "Show colorbar")
+    _add_bool_arg(parser, "grid", INCLUDE_GRID, "Show background grid lines")
+    parser.add_argument("--show", action="store_true", help="Display interactive window instead of saving")
+    args = parser.parse_args()
+
+    data = decode_time_height_data()
+    ht_scale = 3.280839895013123 if args.english_units else 1.0
+    ht_unit = "kft" if args.english_units else "km"
+    heights = HEIGHTS_KM * ht_scale
+
+    is_dark = (args.theme == "dark")
+    bg_color = "#0d1117" if is_dark else "#ffffff"
+    axes_bg = "#0c1016" if is_dark else "#f4f6fa"
+    fg_color = "#e6ecf5" if is_dark else "#181e28"
+    grid_color = "#6e809a" if is_dark else "#94a0b2"
+
+    plt.rcParams.update({
+        "font.family": "sans-serif",
+        "font.size": 10,
+        "axes.titlesize": 11.5,
+        "axes.labelsize": 10.5,
+        "xtick.labelsize": 9.5,
+        "ytick.labelsize": 9.5,
+    })
+
+    fig_size = tuple(args.figsize) if args.figsize is not None else FIG_SIZE
+    fig, ax = plt.subplots(figsize=fig_size, dpi=args.dpi, facecolor=bg_color)
+    ax.set_facecolor(axes_bg)
+
+    if args.cmap:
+        cmap = copy.copy(plt.get_cmap(args.cmap))
+        cmap.set_bad(color=(0.0, 0.0, 0.0, 0.0))
+        finite_vals = data[np.isfinite(data)]
+        vmin = float(np.min(finite_vals)) if finite_vals.size else 0.0
+        vmax = float(np.max(finite_vals)) if finite_vals.size else 1.0
+        if vmax <= vmin:
+            vmax = vmin + 1.0
+        norm = mcolors.Normalize(vmin=vmin, vmax=vmax)
+    elif USE_RGUI_COLORMAP:
+        cmap, norm = build_rgui_colormap()
+        if cmap is None:
+            cmap = copy.copy(plt.get_cmap("viridis"))
+            cmap.set_bad(color=(0.0, 0.0, 0.0, 0.0))
+            norm = None
+    else:
+        cmap = copy.copy(plt.get_cmap("viridis"))
+        cmap.set_bad(color=(0.0, 0.0, 0.0, 0.0))
+        finite_vals = data[np.isfinite(data)]
+        vmin = float(np.min(finite_vals)) if finite_vals.size else 0.0
+        vmax = float(np.max(finite_vals)) if finite_vals.size else 1.0
+        if vmax <= vmin:
+            vmax = vmin + 1.0
+        norm = mcolors.Normalize(vmin=vmin, vmax=vmax)
+
+    segments = split_time_segments(TIME_OFFSETS_SEC, args.mask_gaps)
+    fallback_dt = max(30.0, 0.5 * float(MEDIAN_DT_SEC))
+    h_edges = compute_edges(heights, 0.25 * ht_scale)
+
+    mappable = None
+    for seg in segments:
+        seg_t = TIME_OFFSETS_SEC[seg]
+        seg_d = data[:, seg]
+        if args.linear and len(seg_t) >= 2 and len(heights) >= 2:
+            resampled = resample_segment_bilinear(seg_t, heights, seg_d)
+            if resampled is not None:
+                x0 = float(time_sec_to_x(seg_t[0], args.relative_time))
+                x1 = float(time_sec_to_x(seg_t[-1], args.relative_time))
+                mappable = ax.imshow(
+                    resampled,
+                    origin="lower",
+                    extent=[x0, x1, float(heights[0]), float(heights[-1])],
+                    aspect="auto",
+                    cmap=cmap,
+                    norm=norm,
+                    interpolation="bilinear",
+                )
+                continue
+
+        t_edges = compute_edges(seg_t, fallback_dt)
+        x_edges = time_sec_to_x(t_edges, args.relative_time)
+        mappable = ax.pcolormesh(
+            x_edges,
+            h_edges,
+            seg_d,
+            cmap=cmap,
+            norm=norm,
+            shading="flat",
+        )
+
+    if args.use_zoom and ZOOM_BOUNDS is not None:
+        zt0, zt1, zh0, zh1 = ZOOM_BOUNDS
+        ax.set_xlim(float(time_sec_to_x(zt0, args.relative_time)),
+                    float(time_sec_to_x(zt1, args.relative_time)))
+        ax.set_ylim(float(zh0 * ht_scale), float(zh1 * ht_scale))
+    else:
+        full_t_edges = compute_edges(TIME_OFFSETS_SEC, fallback_dt)
+        ax.set_xlim(float(time_sec_to_x(full_t_edges[0], args.relative_time)),
+                    float(time_sec_to_x(full_t_edges[-1], args.relative_time)))
+        ax.set_ylim(max(0.0, float(h_edges[0])), float(h_edges[-1]))
+
+    if not args.relative_time:
+        ax.xaxis_date()
+        ax.xaxis.set_major_formatter(mdates.DateFormatter("%H:%M", tz=timezone.utc))
+        base_str = datetime.fromtimestamp(BASE_EPOCH_SEC, timezone.utc).strftime("%Y-%m-%d")
+        default_xlabel = f"Time (UTC, {base_str})"
+    else:
+        default_xlabel = "Elapsed Time (min)"
+
+    ax.set_xlabel(args.xlabel if args.xlabel is not None else default_xlabel, color=fg_color)
+    ax.set_ylabel(args.ylabel if args.ylabel is not None else f"Height ({ht_unit})", color=fg_color)
+    ax.tick_params(colors=fg_color, which="both", direction="out")
+    for spine in ax.spines.values():
+        spine.set_color(fg_color)
+        spine.set_linewidth(0.9)
+
+    if args.grid:
+        ax.grid(True, linestyle=":", linewidth=0.75, color=grid_color, alpha=0.65)
+
+    if args.colorbar and mappable is not None:
+        cbar = fig.colorbar(mappable, ax=ax, pad=0.025)
+        cbar_label = args.cbar_label if args.cbar_label is not None else UNITS
+        if cbar_label:
+            cbar.set_label(cbar_label, color=fg_color)
+        cbar.ax.tick_params(colors=fg_color)
+        cbar.outline.set_edgecolor(fg_color)
+
+    if args.title:
+        main_title = args.title_text if args.title_text is not None else (
+            CUSTOM_TITLE if CUSTOM_TITLE else f"{SOURCE_NAME} - {PRODUCT_NAME}"
+            + (f" ({SUBTYPE})" if SUBTYPE else "")
+        )
+        if args.subtitle:
+            subtitle = args.subtitle_text if args.subtitle_text is not None else (
+                f"Base: {TIMESTAMP_UTC}  |  Location: ({STATION_LAT:.3f}, {STATION_LON:.3f})  |  {NUM_TIMES}x{NUM_HEIGHTS}"
+            )
+            title_full = f"{main_title}\n{subtitle}" if subtitle else main_title
+        else:
+            title_full = main_title
+        ax.set_title(title_full, color=fg_color, pad=10, fontsize=10.5)
+
+    fig.tight_layout()
+
+    if args.show or (args.out is None and DEFAULT_FORMAT == "show"):
+        plt.show()
+    else:
+        out_path = args.out if args.out else f"{DEFAULT_STEM}.{DEFAULT_FORMAT}"
+        ext = os.path.splitext(out_path)[1].lower()
+        save_kwargs = {"bbox_inches": "tight", "facecolor": fig.get_facecolor()}
+        if ext not in (".pdf", ".svg", ".eps", ".ps"):
+            save_kwargs["dpi"] = args.dpi
+        fig.savefig(out_path, **save_kwargs)
+        print(f"Saved {out_path}")
+
+
+if __name__ == "__main__":
+    main()
+)PY";
+
+  outScript = py.str();
+  return true;
+}
+
+bool generateDataTableTrendPythonScript(const DataTableTrendSeries& series,
+                                        const DataTableTrendPythonExportMeta& meta,
+                                        const DataTableTrendPythonExportOptions& opts,
+                                        std::string& outScript,
+                                        std::string& outError)
+{
+  outScript.clear();
+  outError.clear();
+
+  if (series.samples.empty()) {
+    outError = "No trend samples are available for the selected cell.";
+    return false;
+  }
+
+  const float figW = std::clamp(opts.figWidthIn, 2.0f, 24.0f);
+  const float figH = std::clamp(opts.figHeightIn, 2.0f, 24.0f);
+  const int dpi = std::clamp(opts.dpi, 72, 1200);
+  const char* themeStr = (opts.theme == 1) ? "dark" : "light";
+  const char* fmtStr = "png";
+  switch (opts.defaultFormat) {
+    case 1: fmtStr = "pdf"; break;
+    case 2: fmtStr = "svg"; break;
+    case 3: fmtStr = "show"; break;
+    default: fmtStr = "png"; break;
+  }
+
+  const std::string figStem = meta.suggestedFigureStem.empty()
+                                ? std::string("trend_figure")
+                                : meta.suggestedFigureStem;
+  const std::string dispName = meta.displayProductName.empty()
+                                 ? meta.productName
+                                 : meta.displayProductName;
+
+  std::ostringstream py;
+  py.imbue(std::locale::classic());
+  py << std::setprecision(6);
+
+  py << "#!/usr/bin/env python3\n"
+     << "\"\"\"Self-contained RGUI Storm-Cell Attribute Trend figure script.\n"
+     << "\n"
+     << "Requires: numpy, matplotlib\n"
+     << "Usage:\n"
+     << "  python3 " << pyEscapeString(figStem) << ".py\n"
+     << "  python3 " << pyEscapeString(figStem) << ".py --theme light --out trend.pdf\n"
+     << "  python3 " << pyEscapeString(figStem) << ".py --no-current-line --no-legend --show\n"
+     << "\"\"\"\n\n"
+     << "import argparse\n"
+     << "from datetime import datetime, timezone\n"
+     << "import os\n\n"
+     << "import numpy as np\n"
+     << "import matplotlib.pyplot as plt\n"
+     << "import matplotlib.dates as mdates\n\n"
+     << "# ---------------------------------------------------------------------------\n"
+     << "# Trend metadata\n"
+     << "# ---------------------------------------------------------------------------\n"
+     << "SOURCE_NAME = \"" << pyEscapeString(meta.sourceName) << "\"\n"
+     << "PRODUCT_NAME = \"" << pyEscapeString(dispName) << "\"\n"
+     << "SUBTYPE = \"" << pyEscapeString(meta.subtype) << "\"\n"
+     << "CELL_ID = \"" << pyEscapeString(series.cellId) << "\"\n"
+     << "TIMESTAMP_UTC = \"" << pyEscapeString(meta.timestampUtc) << "\"\n"
+     << "Y1_NAME = \"" << pyEscapeString(series.y1Name) << "\"\n"
+     << "Y1_UNITS = \"" << pyEscapeString(series.y1Units) << "\"\n"
+     << "Y2_NAME = \"" << pyEscapeString(series.hasY2Axis ? series.y2Name : std::string()) << "\"\n"
+     << "Y2_UNITS = \"" << pyEscapeString(series.hasY2Axis ? series.y2Units : std::string()) << "\"\n"
+     << "CURRENT_EPOCH = " << series.currentTime.epochSec << "\n\n"
+     << "# Default plotting options\n"
+     << "FIG_SIZE = (" << std::fixed << std::setprecision(2) << figW << ", " << figH << ")\n"
+     << "DEFAULT_DPI = " << dpi << "\n"
+     << "DEFAULT_THEME = \"" << themeStr << "\"\n"
+     << "DEFAULT_FORMAT = \"" << fmtStr << "\"\n"
+     << "DEFAULT_STEM = \"" << pyEscapeString(figStem) << "\"\n"
+     << "CUSTOM_TITLE = \"" << pyEscapeString(opts.customTitle) << "\"\n"
+     << "INCLUDE_GRID = " << (opts.includeGrid ? "True" : "False") << "\n"
+     << "INCLUDE_LEGEND = " << (opts.includeLegend ? "True" : "False") << "\n"
+     << "INCLUDE_CURRENT_LINE = " << (opts.includeCurrentTimeLine ? "True" : "False") << "\n"
+     << "INCLUDE_TITLE = " << (opts.includeMetadataTitle ? "True" : "False") << "\n"
+     << "INCLUDE_SUBTITLE = True\n\n";
+
+  py << std::defaultfloat << std::setprecision(6);
+  py << "TIME_EPOCHS = np.array([";
+  for (size_t i = 0; i < series.samples.size(); ++i) {
+    if (i > 0) py << ", ";
+    py << series.samples[i].time.epochSec;
+  }
+  py << "], dtype=np.float64)\n";
+
+  py << "Y1_VALUES = np.array([";
+  for (size_t i = 0; i < series.samples.size(); ++i) {
+    if (i > 0) py << ", ";
+    if (series.samples[i].hasY1 && std::isfinite(series.samples[i].y1)) {
+      py << series.samples[i].y1;
+    } else {
+      py << "np.nan";
+    }
+  }
+  py << "], dtype=np.float64)\n";
+
+  if (series.hasY2Axis) {
+    py << "Y2_VALUES = np.array([";
+    for (size_t i = 0; i < series.samples.size(); ++i) {
+      if (i > 0) py << ", ";
+      if (series.samples[i].hasY2 && std::isfinite(series.samples[i].y2)) {
+        py << series.samples[i].y2;
+      } else {
+        py << "np.nan";
+      }
+    }
+    py << "], dtype=np.float64)\n";
+  } else {
+    py << "Y2_VALUES = None\n";
+  }
+
+  py << R"PY(
+
+def _add_bool_arg(parser, name, default, help_text):
+    dest = name.replace("-", "_")
+    group = parser.add_mutually_exclusive_group(required=False)
+    group.add_argument(f"--{name}", dest=dest, action="store_true",
+                       help=f"{help_text} (default: {default})")
+    group.add_argument(f"--no-{name}", dest=dest, action="store_false",
+                       help=f"Disable: {help_text}")
+    parser.set_defaults(**{dest: default})
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Plot exported RGUI storm-cell attribute trend.")
+    parser.add_argument("--out", default=None, help="Output filename (e.g. trend.png, trend.pdf, trend.svg)")
+    parser.add_argument("--dpi", type=int, default=DEFAULT_DPI, help="DPI for raster output")
+    parser.add_argument("--theme", choices=("light", "dark"), default=DEFAULT_THEME,
+                        help="Plot color theme")
+    parser.add_argument("--figsize", nargs=2, type=float, metavar=("W", "H"), default=None,
+                        help=f"Override figure size in inches (default: {FIG_SIZE[0]} {FIG_SIZE[1]})")
+    parser.add_argument("--title-text", default=None, help="Override main title text")
+    parser.add_argument("--subtitle-text", default=None, help="Override subtitle text")
+    parser.add_argument("--xlabel", default=None, help="Override X-axis label")
+    parser.add_argument("--ylabel", default=None, help="Override primary Y-axis label")
+    parser.add_argument("--y2label", default=None, help="Override secondary Y-axis label")
+    _add_bool_arg(parser, "title", INCLUDE_TITLE, "Show title block")
+    _add_bool_arg(parser, "subtitle", INCLUDE_SUBTITLE, "Show subtitle line")
+    _add_bool_arg(parser, "grid", INCLUDE_GRID, "Show background grid lines")
+    _add_bool_arg(parser, "legend", INCLUDE_LEGEND, "Show legend")
+    _add_bool_arg(parser, "current-line", INCLUDE_CURRENT_LINE, "Show current scan vertical line")
+    parser.add_argument("--show", action="store_true", help="Display interactive window instead of saving")
+    args = parser.parse_args()
+
+    is_dark = (args.theme == "dark")
+    bg_color = "#0d1117" if is_dark else "#ffffff"
+    axes_bg = "#0c1016" if is_dark else "#f8fafc"
+    fg_color = "#e6ecf5" if is_dark else "#181e28"
+    grid_color = "#4b5a70" if is_dark else "#cbd5e1"
+    c1 = "#38bdf8" if is_dark else "#0284c7"
+    c2 = "#fbbf24" if is_dark else "#d97706"
+    cur_col = "#f87171" if is_dark else "#dc2626"
+
+    times = [datetime.fromtimestamp(float(t), timezone.utc) for t in TIME_EPOCHS]
+    x_vals = mdates.date2num(times)
+
+    fig_size = tuple(args.figsize) if args.figsize is not None else FIG_SIZE
+    fig, ax1 = plt.subplots(figsize=fig_size, dpi=args.dpi, facecolor=bg_color)
+    ax1.set_facecolor(axes_bg)
+
+    y1_lbl = Y1_NAME + (f" ({Y1_UNITS})" if Y1_UNITS else "")
+    handles = []
+    labels = []
+
+    l1, = ax1.plot(x_vals, Y1_VALUES, color=c1, marker="o", linewidth=2.0, markersize=5.5, label=y1_lbl)
+    handles.append(l1)
+    labels.append(y1_lbl)
+    ax1.set_ylabel(args.ylabel if args.ylabel is not None else y1_lbl, color=c1)
+    ax1.tick_params(axis="y", colors=c1)
+    ax1.tick_params(axis="x", colors=fg_color)
+    for spine in ax1.spines.values():
+        spine.set_color(fg_color)
+
+    if Y2_VALUES is not None and Y2_NAME:
+        ax2 = ax1.twinx()
+        y2_lbl = Y2_NAME + (f" ({Y2_UNITS})" if Y2_UNITS else "")
+        l2, = ax2.plot(x_vals, Y2_VALUES, color=c2, marker="s", linestyle="--",
+                       linewidth=1.8, markersize=5.0, label=y2_lbl)
+        handles.append(l2)
+        labels.append(y2_lbl)
+        ax2.set_ylabel(args.y2label if args.y2label is not None else y2_lbl, color=c2)
+        ax2.tick_params(axis="y", colors=c2)
+        for spine in ax2.spines.values():
+            spine.set_color(fg_color)
+
+    if args.current_line and CURRENT_EPOCH > 0:
+        cx = mdates.date2num(datetime.fromtimestamp(float(CURRENT_EPOCH), timezone.utc))
+        lc = ax1.axvline(cx, color=cur_col, linestyle=":", linewidth=1.5, alpha=0.85, label="Current Scan")
+        handles.append(lc)
+        labels.append("Current Scan")
+
+    ax1.xaxis_date()
+    ax1.xaxis.set_major_formatter(mdates.DateFormatter("%H:%M", tz=timezone.utc))
+    date_str = times[0].strftime("%Y-%m-%d") if times else ""
+    default_xlabel = f"Time (UTC, {date_str})" if date_str else "Time (UTC)"
+    ax1.set_xlabel(args.xlabel if args.xlabel is not None else default_xlabel, color=fg_color)
+
+    if args.grid:
+        ax1.grid(True, linestyle=":", linewidth=0.8, color=grid_color, alpha=0.7)
+
+    if args.legend and handles:
+        leg = ax1.legend(handles, labels, loc="best", facecolor=bg_color, edgecolor=grid_color, framealpha=0.9)
+        for txt in leg.get_texts():
+            txt.set_color(fg_color)
+
+    if args.title:
+        main_title = args.title_text if args.title_text is not None else (
+            CUSTOM_TITLE if CUSTOM_TITLE else f"{SOURCE_NAME} - {PRODUCT_NAME}"
+            + (f" ({SUBTYPE})" if SUBTYPE else "")
+            + (f" | Cell {CELL_ID}" if CELL_ID else "")
+        )
+        if args.subtitle:
+            subtitle = args.subtitle_text if args.subtitle_text is not None else (
+                f"Scan: {TIMESTAMP_UTC}  |  {len(TIME_EPOCHS)} time step(s)"
+            )
+            full_title = f"{main_title}\n{subtitle}" if subtitle else main_title
+        else:
+            full_title = main_title
+        ax1.set_title(full_title, color=fg_color, pad=10, fontsize=11)
+
+    fig.tight_layout()
+
+    if args.show or (args.out is None and DEFAULT_FORMAT == "show"):
+        plt.show()
+    else:
+        out_path = args.out if args.out else f"{DEFAULT_STEM}.{DEFAULT_FORMAT}"
+        ext = os.path.splitext(out_path)[1].lower()
+        save_kwargs = {"bbox_inches": "tight", "facecolor": fig.get_facecolor()}
+        if ext not in (".pdf", ".svg", ".eps", ".ps"):
+            save_kwargs["dpi"] = args.dpi
+        fig.savefig(out_path, **save_kwargs)
+        print(f"Saved {out_path}")
+
+
+if __name__ == "__main__":
+    main()
+)PY";
+
+  outScript = py.str();
+  return true;
+}
+
+bool generateTable2DPythonScript(const LoadedProduct& loaded,
+                                 const Table2DPythonExportMeta& meta,
+                                 const Table2DPythonExportOptions& opts,
+                                 std::string& outScript,
+                                 std::string& outError)
+{
+  outScript.clear();
+  outError.clear();
+
+  if (!loaded.data.isValid()) {
+    outError = "No valid 2D table product is loaded.";
+    return false;
+  }
+
+  size_t numRows = 0, numCols = 0;
+  productGridDimensions(loaded.data, numRows, numCols);
+  if (numRows == 0 || numCols == 0) {
+    outError = "Active product has no 2D grid data.";
+    return false;
+  }
+
+  if (meta.lastRowPlus1 <= meta.firstRow || meta.lastColPlus1 <= meta.firstCol ||
+      meta.firstRow >= numRows || meta.firstCol >= numCols) {
+    outError = "Export table window is empty or out of bounds.";
+    return false;
+  }
+
+  const size_t r0 = meta.firstRow;
+  const size_t r1 = std::min(meta.lastRowPlus1, numRows);
+  const size_t c0 = meta.firstCol;
+  const size_t c1 = std::min(meta.lastColPlus1, numCols);
+  const size_t nR = r1 - r0;
+  const size_t nC = c1 - c0;
+
+  if (nR > 200 || nC > 200) {
+    outError = "Python table figure is capped at 200x200 cells (got " +
+               std::to_string(nR) + "x" + std::to_string(nC) +
+               "). Use CSV export for full-grid dumps.";
+    return false;
+  }
+
+  const RgRadialData* rs = (loaded.data.kind == RgProductData::Kind::Radial) ? loaded.data.radial.get() : nullptr;
+  const RgTimeHeightData* thg = (loaded.data.kind == RgProductData::Kind::TimeHeightGrid) ? loaded.data.timeHeight.get() : nullptr;
+  const RgGridData* llg = loaded.data.activeGrid(meta.heightLayerIdx);
+
+  const char* rowAxisLabel = "Row";
+  const char* colAxisLabel = "Column";
+  if (rs) {
+    rowAxisLabel = "Range (km)";
+    colAxisLabel = "Azimuth (deg)";
+  } else if (thg) {
+    rowAxisLabel = opts.englishUnits ? "Height (kft)" : "Height (km)";
+    colAxisLabel = "Time (UTC)";
+  } else if (llg) {
+    rowAxisLabel = "Latitude (deg)";
+    colAxisLabel = "Longitude (deg)";
+  }
+
+  const ExtractedColorMapData cmData = extractExportColorMapBins(loaded.colorMap.get());
+  const auto& validBins = cmData.validBins;
+
+  const float figW = std::clamp(opts.figWidthIn, 2.5f, 30.0f);
+  const float figH = std::clamp(opts.figHeightIn, 2.0f, 30.0f);
+  const int dpi = std::clamp(opts.dpi, 72, 1200);
+  const float cellFontPt = std::clamp(opts.cellFontSizePt, 3.0f, 24.0f);
+  const char* themeStr = (opts.theme == 1) ? "dark" : "light";
+  const char* fmtStr = "png";
+  switch (opts.defaultFormat) {
+    case 1: fmtStr = "pdf"; break;
+    case 2: fmtStr = "svg"; break;
+    case 3: fmtStr = "show"; break;
+    default: fmtStr = "png"; break;
+  }
+
+  const std::string figStem = meta.suggestedFigureStem.empty()
+                                ? std::string("table2d_figure")
+                                : meta.suggestedFigureStem;
+  const std::string dispName = meta.displayProductName.empty()
+                                 ? meta.productName
+                                 : meta.displayProductName;
+
+  const bool trackedInWindow = meta.hasTrackedCell &&
+                               meta.trackedRow >= r0 && meta.trackedRow < r1 &&
+                               meta.trackedCol >= c0 && meta.trackedCol < c1;
+
+  std::ostringstream py;
+  py.imbue(std::locale::classic());
+  py << std::setprecision(6);
+
+  py << "#!/usr/bin/env python3\n"
+     << "\"\"\"Self-contained RGUI 2D Tracking Table Matplotlib figure script.\n"
+     << "\n"
+     << "Requires: numpy, matplotlib\n"
+     << "Usage:\n"
+     << "  python3 " << pyEscapeString(figStem) << ".py\n"
+     << "  python3 " << pyEscapeString(figStem) << ".py --theme light --format pdf --output table.pdf\n"
+     << "  python3 " << pyEscapeString(figStem) << ".py --font-size 9 --no-colorbar --title \"Hook Echo\"\n"
+     << "\"\"\"\n\n"
+     << "import argparse\n"
+     << "import math\n"
+     << "import os\n\n"
+     << "import numpy as np\n"
+     << "import matplotlib.pyplot as plt\n"
+     << "import matplotlib.colors as mcolors\n"
+     << "import matplotlib.patches as mpatches\n\n"
+     << "# ---------------------------------------------------------------------------\n"
+     << "# Table metadata\n"
+     << "# ---------------------------------------------------------------------------\n"
+     << "SOURCE_NAME = \"" << pyEscapeString(meta.sourceName) << "\"\n"
+     << "PRODUCT_NAME = \"" << pyEscapeString(dispName) << "\"\n"
+     << "SUBTYPE = \"" << pyEscapeString(meta.subtype) << "\"\n"
+     << "TIMESTAMP_UTC = \"" << pyEscapeString(meta.timestampUtc) << "\"\n"
+     << "UNITS = \"" << pyEscapeString(meta.units) << "\"\n"
+     << "COLORMAP_NAME = \"" << pyEscapeString(meta.colormapName) << "\"\n"
+     << "ROW_AXIS_LABEL = \"" << pyEscapeString(rowAxisLabel) << "\"\n"
+     << "COL_AXIS_LABEL = \"" << pyEscapeString(colAxisLabel) << "\"\n"
+     << "TRACK_MODE = " << meta.trackMode << "  # 0=Mouse, 1=Pin, 2=Camera\n";
+  if (trackedInWindow) {
+    py << "TRACKED_CELL = (" << (meta.trackedRow - r0) << ", " << (meta.trackedCol - c0) << ")\n";
+  } else {
+    py << "TRACKED_CELL = None\n";
+  }
+
+  py << "\n# Default figure options\n"
+     << "FIG_SIZE = (" << std::fixed << std::setprecision(2) << figW << ", " << figH << ")\n"
+     << "DEFAULT_DPI = " << dpi << "\n"
+     << "DEFAULT_FONT_SIZE = " << std::setprecision(1) << cellFontPt << "\n"
+     << "DEFAULT_THEME = \"" << themeStr << "\"\n"
+     << "DEFAULT_FORMAT = \"" << fmtStr << "\"\n"
+     << "DEFAULT_STEM = \"" << pyEscapeString(figStem) << "\"\n"
+     << "CUSTOM_TITLE = \"" << pyEscapeString(opts.customTitle) << "\"\n"
+     << "INCLUDE_VALUES = " << (opts.includeValues ? "True" : "False") << "\n"
+     << "INCLUDE_COLORBAR = " << (opts.includeColorbar ? "True" : "False") << "\n"
+     << "INCLUDE_GRID = " << (opts.includeGrid ? "True" : "False") << "\n"
+     << "INCLUDE_HIGHLIGHT = " << (opts.highlightTrackedCell ? "True" : "False") << "\n"
+     << "INCLUDE_TITLE = " << (opts.includeMetadataTitle ? "True" : "False") << "\n\n";
+
+  // Headers
+  char buf[64];
+  py << std::defaultfloat << std::setprecision(6);
+  py << "ROW_HEADERS = [";
+  for (size_t r = r0; r < r1; ++r) {
+    if (r > r0) py << ", ";
+    if (rs) {
+      const size_t irow = numRows - 1 - r;
+      const double rngKm = rs->distToFirstGateM * 0.001 + static_cast<double>(irow) * rs->gateWidthKm;
+      std::snprintf(buf, sizeof(buf), "%.2f", rngKm);
+    } else if (thg) {
+      const size_t hIdx = numRows - 1 - r;
+      if (hIdx < thg->heightsKm.size()) {
+        const double hv = opts.englishUnits
+          ? (static_cast<double>(thg->heightsKm[hIdx]) * 3.280839895013123)
+          : static_cast<double>(thg->heightsKm[hIdx]);
+        std::snprintf(buf, sizeof(buf), "%.2f", hv);
+      } else {
+        buf[0] = '\0';
+      }
+    } else if (llg) {
+      std::snprintf(buf, sizeof(buf), "%.2f", llg->origin.latDeg - static_cast<double>(r) * llg->latSpacingDeg);
+    } else {
+      std::snprintf(buf, sizeof(buf), "%zu", r);
+    }
+    py << "\"" << pyEscapeString(buf) << "\"";
+  }
+  py << "]\n\n";
+
+  py << "COL_HEADERS = [";
+  for (size_t c = c0; c < c1; ++c) {
+    if (c > c0) py << ", ";
+    if (rs && c < rs->azimuths.size()) {
+      std::snprintf(buf, sizeof(buf), "%.2f", rs->azimuths[c]);
+    } else if (thg && c < thg->timeOffsetsSec.size()) {
+      const RgTime ct(thg->baseTime.epochSec + static_cast<int64_t>(std::llround(thg->timeOffsetsSec[c])));
+      std::snprintf(buf, sizeof(buf), "%s", ct.formatUTC("%H:%M").c_str());
+    } else if (llg) {
+      std::snprintf(buf, sizeof(buf), "%.2f", llg->origin.lonDeg + static_cast<double>(c) * llg->lonSpacingDeg);
+    } else {
+      std::snprintf(buf, sizeof(buf), "%zu", c);
+    }
+    py << "\"" << pyEscapeString(buf) << "\"";
+  }
+  py << "]\n\n";
+
+  // Values & labels
+  py << "VALUES = np.array([\n";
+  std::ostringstream lblStream;
+  lblStream.imbue(std::locale::classic());
+  lblStream << "CELL_LABELS = [\n";
+  for (size_t r = r0; r < r1; ++r) {
+    py << "    [";
+    lblStream << "    [";
+    for (size_t c = c0; c < c1; ++c) {
+      if (c > c0) {
+        py << ", ";
+        lblStream << ", ";
+      }
+      double rawVal = RgConstants::MissingData;
+      bool haveVal = false;
+      if (rs) {
+        const size_t irow = numRows - 1 - r;
+        if (c < rs->numRadials && irow < rs->numGates) {
+          rawVal = rs->valueAt(c, irow);
+          haveVal = !RgConstants::isMissing(rawVal) && !RgConstants::isUnavailable(rawVal);
+        }
+      } else if (thg) {
+        const size_t hIdx = numRows - 1 - r;
+        if (c < thg->numTimes && hIdx < thg->numHeights) {
+          rawVal = thg->valueAt(c, hIdx);
+          haveVal = !RgConstants::isMissing(rawVal) && !RgConstants::isUnavailable(rawVal);
+        }
+      } else if (llg) {
+        if (r < llg->numLats && c < llg->numLons) {
+          rawVal = llg->valueAt(r, c);
+          haveVal = !RgConstants::isMissing(rawVal) && !RgConstants::isUnavailable(rawVal);
+        }
+      }
+
+      if (!haveVal) {
+        py << "np.nan";
+        lblStream << "\"\"";
+      } else if (RgConstants::isRangeFolded(rawVal)) {
+        py << "np.nan";
+        lblStream << "\"RF\"";
+      } else {
+        const double dv = loaded.toColorMapValue(rawVal);
+        if (!std::isfinite(dv)) {
+          py << "np.nan";
+          lblStream << "\"\"";
+        } else {
+          py << dv;
+          if (std::fabs(dv) > 1.0) {
+            std::snprintf(buf, sizeof(buf), "%0.2f", dv);
+          } else {
+            std::snprintf(buf, sizeof(buf), "%0.5f", dv);
+          }
+          lblStream << "\"" << buf << "\"";
+        }
+      }
+    }
+    py << "],\n";
+    lblStream << "],\n";
+  }
+  py << "], dtype=np.float64)\n\n";
+  lblStream << "]\n\n";
+  py << lblStream.str();
+
+  // Colormap bins
+  if (!validBins.empty()) {
+    py << "RGUI_COLORMAP_BINS = [\n";
+    for (const auto& b : validBins) {
+      py << "    (" << b.l << ", " << b.u << ", " << (b.isLinear ? "True" : "False") << ", "
+         << formatRgbaTuple(b.r, b.g, b.b, b.a) << ", "
+         << formatRgbaTuple(b.r2, b.g2, b.b2, b.a2) << "),\n";
+    }
+    py << "]\n"
+       << "VMIN = " << validBins.front().l << "\n"
+       << "VMAX = " << validBins.back().u << "\n"
+       << "UNDER_RGBA = " << (cmData.hasUnder ? formatRgbaTuple(cmData.underR, cmData.underG, cmData.underB, cmData.underA) : "None") << "\n"
+       << "OVER_RGBA = " << (cmData.hasOver ? formatRgbaTuple(cmData.overR, cmData.overG, cmData.overB, cmData.overA) : "None") << "\n";
+  } else {
+    py << "RGUI_COLORMAP_BINS = []\n"
+       << "VMIN = None\n"
+       << "VMAX = None\n"
+       << "UNDER_RGBA = None\n"
+       << "OVER_RGBA = None\n";
+  }
+
+  py << R"PY(
+
+def build_rgui_colormap(bad_rgba, n_colors=512):
+    if not RGUI_COLORMAP_BINS or VMIN is None or VMAX is None or VMAX <= VMIN:
+        cmap = plt.get_cmap("viridis").copy()
+        cmap.set_bad(color=bad_rgba)
+        return cmap, None
+    xs = np.linspace(VMIN, VMAX, n_colors)
+    lut = np.zeros((n_colors, 4), dtype=np.float64)
+    for i, x in enumerate(xs):
+        chosen = RGUI_COLORMAP_BINS[-1]
+        for b in RGUI_COLORMAP_BINS:
+            if x <= b[1]:
+                chosen = b
+                break
+        lo, hi, is_lin, c0, c1 = chosen
+        if is_lin and hi > lo:
+            w = float(np.clip((x - lo) / (hi - lo), 0.0, 1.0))
+            rgba = (1.0 - w) * np.array(c0, dtype=np.float64) + w * np.array(c1, dtype=np.float64)
+        else:
+            rgba = np.array(c0, dtype=np.float64)
+        lut[i] = np.clip(rgba / 255.0, 0.0, 1.0)
+    cmap = mcolors.ListedColormap(lut, name=COLORMAP_NAME or "rgui")
+    cmap.set_bad(color=bad_rgba)
+    if UNDER_RGBA is not None:
+        cmap.set_under(color=tuple(c / 255.0 for c in UNDER_RGBA))
+    if OVER_RGBA is not None:
+        cmap.set_over(color=tuple(c / 255.0 for c in OVER_RGBA))
+    norm = mcolors.Normalize(vmin=VMIN, vmax=VMAX, clip=False)
+    return cmap, norm
+
+
+def contrast_text_color(rgba):
+    lum = 0.2126 * rgba[0] + 0.7152 * rgba[1] + 0.0722 * rgba[2]
+    return "#111827" if lum > 0.48 else "#f8fafc"
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Render RGUI 2D Tracking Table figure.")
+    parser.add_argument("--theme", choices=["light", "dark"], default=DEFAULT_THEME)
+    parser.add_argument("--format", choices=["png", "pdf", "svg", "show"], default=DEFAULT_FORMAT)
+    parser.add_argument("--output", "--out", dest="output", default=None)
+    parser.add_argument("--dpi", type=int, default=DEFAULT_DPI)
+    parser.add_argument("--font-size", type=float, default=DEFAULT_FONT_SIZE)
+    parser.add_argument("--figsize", type=float, nargs=2, metavar=("W", "H"), default=None)
+    parser.add_argument("--no-values", action="store_false", dest="values", default=INCLUDE_VALUES)
+    parser.add_argument("--no-grid", action="store_false", dest="grid", default=INCLUDE_GRID)
+    parser.add_argument("--no-colorbar", action="store_false", dest="colorbar", default=INCLUDE_COLORBAR)
+    parser.add_argument("--no-highlight", action="store_false", dest="highlight", default=INCLUDE_HIGHLIGHT)
+    parser.add_argument("--no-title", action="store_false", dest="title", default=INCLUDE_TITLE)
+    parser.add_argument("--title", dest="title_text", default=None)
+    parser.add_argument("--show", action="store_true")
+    args = parser.parse_args()
+
+    is_dark = (args.theme == "dark")
+    bg_color = "#0b0f17" if is_dark else "#ffffff"
+    axes_bg = "#0f141d" if is_dark else "#f1f5f9"
+    fg_color = "#e6edf7" if is_dark else "#111827"
+    muted_color = "#94a3b8" if is_dark else "#475569"
+    grid_color = "#0b0f17" if is_dark else "#64748b"
+    bad_rgba = (0.06, 0.08, 0.11, 1.0) if is_dark else (0.945, 0.96, 0.976, 1.0)
+
+    cmap, norm = build_rgui_colormap(bad_rgba)
+    nrows, ncols = VALUES.shape
+
+    fig_size = tuple(args.figsize) if args.figsize is not None else FIG_SIZE
+    fig, ax = plt.subplots(figsize=fig_size, dpi=args.dpi, facecolor=bg_color)
+    ax.set_facecolor(axes_bg)
+
+    masked = np.ma.masked_invalid(VALUES)
+    im = ax.imshow(
+        masked,
+        cmap=cmap,
+        norm=norm,
+        aspect="auto",
+        origin="upper",
+        interpolation="nearest",
+    )
+
+    if args.grid:
+        ax.set_xticks(np.arange(-0.5, ncols, 1.0), minor=True)
+        ax.set_yticks(np.arange(-0.5, nrows, 1.0), minor=True)
+        ax.grid(which="minor", color=grid_color, linestyle="-", linewidth=0.7, alpha=0.85)
+        ax.tick_params(which="minor", bottom=False, left=False, top=False, right=False)
+
+    if args.values:
+        for r in range(nrows):
+            for c in range(ncols):
+                lbl = CELL_LABELS[r][c]
+                if not lbl:
+                    continue
+                val = VALUES[r, c]
+                if math.isfinite(val):
+                    if norm is not None:
+                        rgba = cmap(norm(val))
+                    else:
+                        vmin_f = float(np.nanmin(VALUES))
+                        vmax_f = float(np.nanmax(VALUES))
+                        w = 0.5 if vmax_f <= vmin_f else (val - vmin_f) / (vmax_f - vmin_f)
+                        rgba = cmap(float(np.clip(w, 0.0, 1.0)))
+                    tcol = contrast_text_color(rgba)
+                else:
+                    tcol = fg_color
+                ax.text(
+                    c, r, lbl,
+                    ha="center", va="center",
+                    fontsize=args.font_size,
+                    color=tcol,
+                    fontfamily="DejaVu Sans",
+                )
+
+    if args.highlight and TRACKED_CELL is not None:
+        tr, tc = TRACKED_CELL
+        if 0 <= tr < nrows and 0 <= tc < ncols:
+            if TRACK_MODE == 1:
+                hcol = "#ffd228" if is_dark else "#d97706"
+            elif TRACK_MODE == 2:
+                hcol = "#5ae1ff" if is_dark else "#0284c7"
+            else:
+                hcol = "#ffffff" if is_dark else "#111827"
+            rect = mpatches.Rectangle(
+                (tc - 0.48, tr - 0.48), 0.96, 0.96,
+                fill=False, edgecolor=hcol, linewidth=2.2, zorder=6,
+            )
+            ax.add_patch(rect)
+
+    # Smart tick thinning for large sub-tables
+    x_step = max(1, math.ceil(ncols / 24))
+    y_step = max(1, math.ceil(nrows / 30))
+    x_idx = np.arange(0, ncols, x_step)
+    y_idx = np.arange(0, nrows, y_step)
+    ax.set_xticks(x_idx)
+    ax.set_xticklabels([COL_HEADERS[i] for i in x_idx], fontsize=max(6.0, args.font_size), color=fg_color)
+    ax.set_yticks(y_idx)
+    ax.set_yticklabels([ROW_HEADERS[i] for i in y_idx], fontsize=max(6.0, args.font_size), color=fg_color)
+
+    ax.xaxis.set_ticks_position("top")
+    ax.xaxis.set_label_position("top")
+    ax.set_xlabel(COL_AXIS_LABEL, color=fg_color, labelpad=8, fontsize=max(8.0, args.font_size + 1.5))
+    ax.set_ylabel(ROW_AXIS_LABEL, color=fg_color, labelpad=8, fontsize=max(8.0, args.font_size + 1.5))
+    ax.tick_params(axis="both", which="major", colors=fg_color, length=3.0)
+    for spine in ax.spines.values():
+        spine.set_color(muted_color)
+        spine.set_linewidth(0.9)
+
+    if args.colorbar:
+        cb = fig.colorbar(im, ax=ax, pad=0.025, fraction=0.04)
+        cb.outline.set_edgecolor(muted_color)
+        cb.ax.tick_params(colors=fg_color, labelsize=max(7.0, args.font_size))
+        if UNITS:
+            cb.set_label(UNITS, color=fg_color, fontsize=max(8.0, args.font_size + 1.0))
+
+    if args.title:
+        main_title = args.title_text if args.title_text is not None else (
+            CUSTOM_TITLE if CUSTOM_TITLE else f"{SOURCE_NAME} - {PRODUCT_NAME}"
+            + (f" ({SUBTYPE})" if SUBTYPE else "")
+        )
+        sub_bits = []
+        if TIMESTAMP_UTC:
+            sub_bits.append(TIMESTAMP_UTC)
+        sub_bits.append(f"{nrows} x {ncols} cells")
+        full_title = f"{main_title}\n" + "  |  ".join(sub_bits)
+        ax.set_title(full_title, color=fg_color, pad=14, fontsize=max(10.0, args.font_size + 3.0))
+
+    fig.tight_layout()
+
+    if args.show or (args.output is None and args.format == "show"):
+        plt.show()
+    else:
+        fmt = args.format if args.format != "show" else "png"
+        out_path = args.output if args.output else f"{DEFAULT_STEM}.{fmt}"
         ext = os.path.splitext(out_path)[1].lower()
         save_kwargs = {"bbox_inches": "tight", "facecolor": fig.get_facecolor()}
         if ext not in (".pdf", ".svg", ".eps", ".ps"):

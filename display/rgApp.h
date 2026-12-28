@@ -12,6 +12,8 @@
 #include "rgSnapshot.h"
 #include "rgTypes.h"
 #include "rgIsosurface.h"
+#include "rgDataTable.h"
+#include "rgTimeHeight.h"
 #include "rgVSlice.h"
 #include "rgVSliceExport.h"
 
@@ -48,6 +50,32 @@ enum class LayoutMode : int
   TileC = 3
 };
 
+enum class SubTimeSnapMode : uint8_t
+{
+  Nearest = 0,
+  FirstAfterOrStart,
+  LastBeforeOrEnd,
+  End
+};
+
+struct TimeHeightStepInfo
+{
+  bool active = false;
+  int curIdx = 0;
+  int count = 0;
+  int stride = 1;
+  RgTime curSubTime;
+  bool canPrev = false;
+  bool prevIsFileRollover = false;
+  RgTime prevDisplayTime;
+  bool canNext = false;
+  bool nextIsFileRollover = false;
+  RgTime nextDisplayTime;
+  bool canLatest = false;
+  bool latestIsFileJump = false;
+  RgTime latestDisplayTime;
+};
+
 struct ProductLayer
 {
   std::string sourceName;
@@ -71,6 +99,13 @@ struct ProductLayer
   int heightLayerStride = 1;
   bool hasTargetHeightKm = false;
   double targetHeightKm = 0.0;
+  int subTimeIdx = 0;
+  int subTimeStride = 1;
+  bool hasTargetSubTime = false;
+  RgTime targetSubTime;
+  uint64_t lastSubTimeProductGen = 0;
+  SubTimeSnapMode subTimeSnapMode = SubTimeSnapMode::Nearest;
+  bool pendingSyncSubTimeOnLoad = false;
 };
 
 struct BaseMapState
@@ -147,6 +182,37 @@ struct Table2DState
   double lastSyncedDataH = 0.0;
   float lastSyncedCellW = 0.0f;
   float lastSyncedCellH = 0.0f;
+  float fontScale = 1.0f;
+  bool lightTheme = false;
+  SliceRect2f lastViewRect;
+  SliceRect2f lastTableRect;
+};
+
+struct Table2DCsvExportOptions
+{
+  int regionMode = 0;               // 0 = Visible Window, 1 = Centered on Tracked Cell, 2 = Full Grid
+  int centerRows = 15;
+  int centerCols = 11;
+  bool includeMetadataHeader = false;
+  int missingMode = 0;              // 0 = Empty, 1 = NaN, 2 = -99900
+  bool useDisplayUnits = true;
+};
+
+struct Table2DPngExportOptions
+{
+  int regionMode = 0;               // 0 = Visible Window, 1 = Centered on Tracked Cell
+  int centerRows = 15;
+  int centerCols = 11;
+  float fontScale = 1.0f;
+  int cellPadX = 6;
+  int cellPadY = 4;
+  bool lightTheme = false;
+  bool includeTitle = true;
+  bool includeHeaders = true;
+  bool includeGridLines = true;
+  bool highlightTrackedCell = true;
+  bool previewScroll1to1 = false;
+  std::string customTitle;
 };
 
 struct Table2DMetrics
@@ -157,7 +223,11 @@ struct Table2DMetrics
   float topHeaderH = 18.0f;
 };
 
-Table2DMetrics computeTable2DMetrics();
+float table2DToolbarHeight();
+Table2DMetrics computeTable2DMetrics(float fontScale = 1.0f);
+void resolveTable2DWindow(const Table2DState& tbl, size_t numRows, size_t numCols,
+                          int regionMode, int centerRows, int centerCols,
+                          size_t& outR0, size_t& outR1, size_t& outC0, size_t& outC1);
 void centerTableOnCell(Table2DState& tbl, size_t row, size_t col,
                        size_t numRows, size_t numCols,
                        const Table2DMetrics& m, double dataW, double dataH);
@@ -210,6 +280,9 @@ struct DisplayPane
   IsoBoxState iso;
   IsoGPU isoGpu;
   PaneFBO isoChartFbo;
+  TimeHeightState timeHeight;
+  TimeHeightGPU timeHeightGpu;
+  DataTableState dataTable;
 
   bool showColorKey = true;
   bool show2DTable = false;
@@ -401,6 +474,12 @@ private:
   const LoadedProduct* resolvePaneLatLonGridProduct(const DisplayPane& pane, int* outHeightLayerIdx = nullptr);
   void setLayerHeightIndex(DisplayPane& pane, int layerIdx, int newHeightIdx, bool propagateToGroup);
   void syncGroupHeightLayer(const DisplayPane& sourcePane, double heightKm, const std::string& sourceName);
+  void syncLayerSubTimeToLoaded(ProductLayer& layer, const LoadedProduct* lp) const;
+  TimeHeightStepInfo computeTimeHeightStepInfo(const ProductLayer& layer, const NavInfo& nav) const;
+  void gotoTimeHeightFile(DisplayPane& pane, int layerIdx, const RecordEntry& targetRec,
+                          SubTimeSnapMode snapMode, const RgTime& refTime);
+  void setLayerSubTimeIndex(DisplayPane& pane, int layerIdx, int newSubIdx,
+                            bool syncOtherProducts, bool propagateToGroup);
   SliceSupportStatus evaluateProductSliceSupport(const ProductLayer& layer, std::string& outDetail) const;
   void updatePaneSliceVolumeAndBuffers(DisplayPane& pane, double dtSec);
   void syncOtherCameras(const DisplayPane& sourcePane);
@@ -432,6 +511,11 @@ private:
   void openIsoPythonExportModal(const DisplayPane& pane);
   bool executeIsoPythonExport(const DisplayPane& pane, const std::string& path,
                               std::string& outError);
+  std::string calcDefaultTimeHeightExportPath(const DisplayPane& pane, const char* ext) const;
+  void openTimeHeightPngExportModal(const DisplayPane& pane);
+  void openTimeHeightPythonExportModal(const DisplayPane& pane);
+  bool executeTimeHeightPythonExport(const DisplayPane& pane, const std::string& path,
+                                     std::string& outError);
   void drawPaneContextMenu(DisplayPane& pane, size_t paneIdx, int& pendingSwapIdx);
 
   void drawMainMenuBar();
@@ -447,8 +531,53 @@ private:
   void drawOutlinedText(ImDrawList* dl, const ImVec2& pos, ImU32 color, const char* text);
   void drawPaneTable2D(DisplayPane& pane, const LoadedProduct* loaded, int heightLayerIdx,
                        const ImVec2& minPt, const ImVec2& maxPt, bool& wantActivatePane);
+  void openTable2DCsvExportModal(const DisplayPane& pane);
+  void openTable2DPngExportModal(const DisplayPane& pane);
+  void openTable2DPythonExportModal(const DisplayPane& pane);
+  bool executeTable2DCsvExport(const DisplayPane& pane, const std::string& path,
+                               std::string& outError);
+  bool executeTable2DPngExport(const DisplayPane& pane, const std::string& path,
+                               std::string& outError);
+  bool executeTable2DPythonExport(const DisplayPane& pane, const std::string& path,
+                                  std::string& outError);
+  void drawTable2DPngPreview(const DisplayPane& pane, const LoadedProduct& loaded,
+                             int heightLayerIdx, const ProductLayer* layer,
+                             const ImVec2& previewSize,
+                             int& outFullW, int& outFullH,
+                             size_t& outRows, size_t& outCols);
   const LoadedProduct* findPaneTableProduct(const DisplayPane& pane,
                                             const ProductLayer** outLayer = nullptr);
+  const LoadedProduct* findPaneTimeHeightProduct(const DisplayPane& pane,
+                                                 const ProductLayer** outLayer = nullptr,
+                                                 int* outLayerIdx = nullptr);
+  void drawTimeHeightSubView(DisplayPane& pane,
+                             const LoadedProduct& loaded,
+                             ProductLayer& layer,
+                             int layerIdx,
+                             const ImVec2& vMin, const ImVec2& vMax,
+                             bool& wantActivatePane);
+  const LoadedProduct* findPaneDataTableProduct(const DisplayPane& pane,
+                                                const ProductLayer** outLayer = nullptr);
+  void drawDataTableSubView(DisplayPane& pane,
+                            const LoadedProduct& loaded,
+                            const ProductLayer& layer,
+                            const ImVec2& vMin, const ImVec2& vMax,
+                            bool& wantActivatePane);
+  void drawDataTableMapOverlay(DisplayPane& pane, ImDrawList* dl,
+                               const ImVec2& imgPos, const ImVec2& imgSize,
+                               double aspect, bool mapHovered, bool anyCameraDrag);
+  bool exportDataTableCsv(const DisplayPane& pane,
+                          const LoadedProduct& loaded,
+                          const ProductLayer& layer);
+  bool buildDataTableCellTrend(const DisplayPane& pane,
+                               const LoadedProduct& loaded,
+                               const ProductLayer& layer,
+                               DataTableTrendSeries& outSeries);
+  std::string calcDefaultTrendExportPath(const DisplayPane& pane, const char* ext) const;
+  void openDataTableTrendPngExportModal(const DisplayPane& pane);
+  void openDataTableTrendPythonExportModal(const DisplayPane& pane);
+  bool executeDataTableTrendPythonExport(const DisplayPane& pane, const std::string& path,
+                                         std::string& outError);
   void seedTablePinLocation(DisplayPane& pane);
 
   void drawPaneFloatingReadout(const DisplayPane& pane, ImDrawList* dl,
@@ -654,7 +783,13 @@ private:
     VSlicePanelNoSlider,
     VSliceDataOnly,
     IsoChartCanvasOnly,
-    IsoChartPanelFull
+    IsoChartPanelFull,
+    TimeHeightChartNoToolbar,
+    TimeHeightPanelFull,
+    TimeHeightDataOnly,
+    DataTableTrendNoToolbar,
+    DataTableTrendFull,
+    DataTableTrendPlotOnly
   };
   struct PendingSnapshot
   {
@@ -670,7 +805,9 @@ private:
   enum class ToolPngTarget : int
   {
     VSlice = 0,
-    Isosurface = 1
+    Isosurface = 1,
+    TimeHeight = 2,
+    DataTableTrend = 3
   };
   ToolPngTarget myToolPngTarget = ToolPngTarget::VSlice;
   bool myShowVSlicePngModal = false;
@@ -678,6 +815,8 @@ private:
   char myVSlicePngPathBuf[512] = {};
   int myVSlicePngRegion = 0;
   int myIsoPngRegion = 0;
+  int myTimeHeightPngRegion = 0;
+  int myTrendPngRegion = 0;
   bool myVSlicePngHideHeightBar = true;
   bool myVSlicePngCustomSize = false;
   int myVSlicePngWidth = 1000;
@@ -695,6 +834,35 @@ private:
   char myIsoPyTitleBuf[256] = {};
   IsoPythonExportOptions myIsoPyOpts;
   std::string myIsoPyError;
+  bool myShowTimeHeightPyModal = false;
+  int myTimeHeightPyPaneId = -1;
+  char myTimeHeightPyPathBuf[512] = {};
+  char myTimeHeightPyTitleBuf[256] = {};
+  TimeHeightPythonExportOptions myTimeHeightPyOpts;
+  std::string myTimeHeightPyError;
+  bool myShowTrendPyModal = false;
+  int myTrendPyPaneId = -1;
+  char myTrendPyPathBuf[512] = {};
+  char myTrendPyTitleBuf[256] = {};
+  DataTableTrendPythonExportOptions myTrendPyOpts;
+  std::string myTrendPyError;
+  bool myShowTable2DCsvModal = false;
+  int myTable2DCsvPaneId = -1;
+  char myTable2DCsvPathBuf[512] = {};
+  Table2DCsvExportOptions myTable2DCsvOpts;
+  std::string myTable2DCsvError;
+  bool myShowTable2DPngModal = false;
+  int myTable2DPngPaneId = -1;
+  char myTable2DPngPathBuf[512] = {};
+  char myTable2DPngTitleBuf[256] = {};
+  Table2DPngExportOptions myTable2DPngOpts;
+  std::string myTable2DPngError;
+  bool myShowTable2DPyModal = false;
+  int myTable2DPyPaneId = -1;
+  char myTable2DPyPathBuf[512] = {};
+  char myTable2DPyTitleBuf[256] = {};
+  Table2DPythonExportOptions myTable2DPyOpts;
+  std::string myTable2DPyError;
   bool myShowDeletePaneConfirm = false;
   int myDeletePaneId = -1;
   bool myShowCloseConfirmModal = false;

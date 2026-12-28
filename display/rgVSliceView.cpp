@@ -585,8 +585,15 @@ void wg_App::drawLeftSubViewColumn(DisplayPane& pane,
   SliceProbe& probe = sliceProbeForPane(pane);
   PaneSliceState& ps = pane.slice;
 
-  enum SubViewKind { SubVSlice, SubCAPPI, SubIso, SubPPI, SubTable2D, SubDebug };
+  enum SubViewKind { SubTimeHeight, SubDataTable, SubVSlice, SubCAPPI, SubIso, SubPPI, SubTable2D, SubDebug };
   std::vector<SubViewKind> views;
+  const ProductLayer* thLayer = nullptr;
+  int thLayerIdx = -1;
+  const LoadedProduct* thLoaded = findPaneTimeHeightProduct(pane, &thLayer, &thLayerIdx);
+  if (thLoaded && thLayer && thLayerIdx >= 0 && pane.timeHeight.showChart) views.push_back(SubTimeHeight);
+  const ProductLayer* dtLayer = nullptr;
+  const LoadedProduct* dtLoaded = findPaneDataTableProduct(pane, &dtLayer);
+  if (dtLoaded && dtLayer && pane.dataTable.showTable) views.push_back(SubDataTable);
   if (ps.showVerticalSlice) views.push_back(SubVSlice);
   if (ps.showCappiView)     views.push_back(SubCAPPI);
   if (pane.iso.enabled && pane.iso.showChartPanel) views.push_back(SubIso);
@@ -618,6 +625,24 @@ void wg_App::drawLeftSubViewColumn(DisplayPane& pane,
     }
 
     switch (views[vi]) {
+      case SubTimeHeight: {
+        if (thLoaded && thLayerIdx >= 0 && thLayerIdx < static_cast<int>(pane.products.size())) {
+          bool thAct = false;
+          drawTimeHeightSubView(pane, *thLoaded, pane.products[thLayerIdx], thLayerIdx, vMin, vMax, thAct);
+          if (thAct) wantActivatePane = true;
+        }
+        break;
+      }
+
+      case SubDataTable: {
+        if (dtLoaded && dtLayer) {
+          bool dtAct = false;
+          drawDataTableSubView(pane, *dtLoaded, *dtLayer, vMin, vMax, dtAct);
+          if (dtAct) wantActivatePane = true;
+        }
+        break;
+      }
+
       case SubVSlice: {
         std::string title = shortDisp.empty()
           ? std::string("Vertical Slice")
@@ -1085,13 +1110,6 @@ void wg_App::drawLeftSubViewColumn(DisplayPane& pane,
           }
           ImGui::SameLine();
         };
-        presetBtn("3D", -35.0f, 28.0f, 3.5f);
-        presetBtn("Top", 0.0f, 84.0f, 3.6f);
-        presetBtn("S", 0.0f, 8.0f, 3.5f);
-        presetBtn("W", -90.0f, 8.0f, 3.5f);
-        presetBtn("N", 180.0f, 8.0f, 3.5f);
-        presetBtn("E", 90.0f, 8.0f, 3.5f);
-
         auto toggleChip = [&](const char* lbl, bool& flag) {
           const bool wasOn = flag;
           if (wasOn) {
@@ -1106,6 +1124,18 @@ void wg_App::drawLeftSubViewColumn(DisplayPane& pane,
           }
           ImGui::SameLine();
         };
+        toggleChip(iso.fullPaneMode ? "Split" : "Full", iso.fullPaneMode);
+        if (ImGui::IsItemHovered()) {
+          ImGui::SetTooltip(iso.fullPaneMode
+                              ? "Return to split view alongside the 3D globe"
+                              : "Expand the 3D isosurface chart across the full pane");
+        }
+        presetBtn("3D", -35.0f, 28.0f, 2.9f);
+        presetBtn("Top", 0.0f, 84.0f, 3.1f);
+        presetBtn("S", 0.0f, 8.0f, 2.9f);
+        presetBtn("W", -90.0f, 8.0f, 2.9f);
+        presetBtn("N", 180.0f, 8.0f, 2.9f);
+        presetBtn("E", 90.0f, 8.0f, 2.9f);
         toggleChip("Floor", iso.chartShowFloorMap);
         toggleChip("Grid", iso.chartShowGrid);
         toggleChip("Light", iso.chartLightTheme);
@@ -1177,6 +1207,8 @@ void wg_App::drawLeftSubViewColumn(DisplayPane& pane,
           }
           if (ImGui::MenuItem("Auto Shell", nullptr, false, ps.volume != nullptr) && ps.volume) {
             iso.applyAutoShellPreset(*ps.volume);
+          }
+          if (ImGui::MenuItem("Full-Pane Chart", nullptr, &iso.fullPaneMode)) {
           }
           if (ImGui::MenuItem("Paper Light Theme", nullptr, iso.chartLightTheme)) {
             iso.chartLightTheme = !iso.chartLightTheme;

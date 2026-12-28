@@ -268,6 +268,103 @@ struct RgHeightGridData
   std::string formatLayerLabel(int idx, bool englishUnits = false) const;
 };
 
+struct RgTimeHeightData
+{
+  RgLLH location;
+  RgTime baseTime;
+  size_t numTimes = 0;
+  size_t numHeights = 0;
+  std::vector<float> timeOffsetsSec; // sorted ascending, size == numTimes
+  std::vector<float> heightsKm;      // sorted ascending, size == numHeights (km MSL)
+  std::vector<float> values;         // row-major [t * numHeights + h]
+
+  bool valid() const
+  {
+    return numTimes > 0 && numHeights > 0 &&
+           timeOffsetsSec.size() == numTimes &&
+           heightsKm.size() == numHeights &&
+           values.size() == numTimes * numHeights;
+  }
+
+  float valueAt(size_t tIdx, size_t hIdx) const
+  {
+    if (tIdx >= numTimes || hIdx >= numHeights) {
+      return static_cast<float>(RgConstants::MissingData);
+    }
+    return values[tIdx * numHeights + hIdx];
+  }
+
+  double medianTimeStepSec() const;
+  size_t clampTimeIndex(int idx) const;
+  RgTime timeAt(int idx) const;
+  int nearestTimeIndexForTime(const RgTime& target) const;
+  int firstTimeIndexAfter(const RgTime& target) const;
+  int lastTimeIndexBefore(const RgTime& target) const;
+  std::string formatSubTimeLabel(int idx, bool relative = false) const;
+  std::string formatSubTimeHMS(int idx) const;
+  double sampleNearest(double tSec, double hKm, double maxTimeGapSec,
+                       size_t* outTIdx = nullptr, size_t* outHIdx = nullptr) const;
+  double sampleLinear(double tSec, double hKm, double maxTimeGapSec,
+                      size_t* outTIdx = nullptr, size_t* outHIdx = nullptr) const;
+};
+
+struct RgTableColumn
+{
+  enum class Type : uint8_t
+  {
+    Integer = 0,
+    Float = 1,
+    String = 2
+  };
+
+  std::string name;
+  std::string units;
+  Type type = Type::String;
+  std::vector<int32_t> intVals;
+  std::vector<float> floatVals;
+  std::vector<std::string> strVals;
+
+  size_t size() const
+  {
+    switch (type) {
+      case Type::Integer: return intVals.size();
+      case Type::Float:   return floatVals.size();
+      case Type::String:  return strVals.size();
+    }
+    return 0;
+  }
+
+  bool isNumeric() const { return type == Type::Integer || type == Type::Float; }
+  double asDouble(size_t row, bool& outValid) const;
+  std::string asString(size_t row) const;
+};
+
+struct RgDataTableData
+{
+  RgLLH origin;
+  RgTime time;
+  size_t numRows = 0;
+  std::vector<RgTableColumn> columns;
+
+  // Auto-detected semantic column indices (-1 if absent)
+  int latCol = -1;
+  int lonCol = -1;
+  int heightCol = -1;
+  int idCol = -1;
+  int dirCol = -1;
+  int speedCol = -1;
+  int uCol = -1;
+  int vCol = -1;
+  int defaultColorCol = -1;
+
+  bool valid() const { return !columns.empty(); }
+  bool hasGeo() const { return latCol >= 0 && lonCol >= 0; }
+  void detectSemanticColumns();
+  bool rowLatLonHeight(size_t row, double& outLat, double& outLon, double& outHtKm) const;
+  bool rowMotionKmPerHr(size_t row, double& outEastKmHr, double& outNorthKmHr) const;
+  bool columnMinMax(int colIdx, double& outMin, double& outMax) const;
+};
+
 void computeLatLonGridLines(const RgGridData& llg, int spacingMode, int divisions, float stepDeg,
                             std::vector<double>& outLats, std::vector<double>& outLons);
 
@@ -278,7 +375,9 @@ struct RgProductData
     None = 0,
     Radial = 1,
     LatLonGrid = 2,
-    LatLonHeightGrid = 3
+    LatLonHeightGrid = 3,
+    TimeHeightGrid = 4,
+    DataTable = 5
   };
 
   Kind kind = Kind::None;
@@ -291,6 +390,8 @@ struct RgProductData
   std::shared_ptr<RgRadialData> radial;
   std::shared_ptr<RgGridData> grid;
   std::shared_ptr<RgHeightGridData> heightGrid;
+  std::shared_ptr<RgTimeHeightData> timeHeight;
+  std::shared_ptr<RgDataTableData> dataTable;
   std::shared_ptr<RgColorMap> colorMap;
   RgUnitTransform colorMapUnitConv;
 
@@ -298,7 +399,9 @@ struct RgProductData
   {
     return (kind == Kind::Radial && radial != nullptr) ||
            (kind == Kind::LatLonGrid && grid != nullptr) ||
-           (kind == Kind::LatLonHeightGrid && heightGrid != nullptr && !heightGrid->layers.empty());
+           (kind == Kind::LatLonHeightGrid && heightGrid != nullptr && !heightGrid->layers.empty()) ||
+           (kind == Kind::TimeHeightGrid && timeHeight != nullptr && timeHeight->valid()) ||
+           (kind == Kind::DataTable && dataTable != nullptr && dataTable->valid());
   }
 
   const RgGridData* activeGrid(int heightLayerIdx = 0) const

@@ -75,7 +75,7 @@ constexpr std::array<PrefPageDesc, 11> kPrefPages = {{
     "WORKFLOW",
     "Window Sync",
     "Window Synchronization",
-    "window grouping sync camera time subtype source vslice"
+    "window grouping sync camera time subtype layer height source cursor readout"
   },
   {
     wg_PrefsDialog::PageId::Looping,
@@ -778,14 +778,26 @@ void wg_PrefsDialog::drawActivePage(PrefsDialogContext& ctx, bool filterMatchesL
     case PageId::WindowSync: {
       drawSectionHeader("Window Synchronization");
 
-      ImGuiTableFlags tf = ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchSame;
-      if (ImGui::BeginTable("##sync_grp_table", 6, tf)) {
-        ImGui::TableSetupColumn("Group Name", ImGuiTableColumnFlags_WidthStretch, 1.35f);
-        ImGui::TableSetupColumn("Camera", ImGuiTableColumnFlags_WidthStretch, 0.75f);
-        ImGui::TableSetupColumn("Time", ImGuiTableColumnFlags_WidthStretch, 0.65f);
-        ImGui::TableSetupColumn("Subtype\n(Same Source)", ImGuiTableColumnFlags_WidthStretch, 1.0f);
-        ImGui::TableSetupColumn("Subtype\n(All Sources)", ImGuiTableColumnFlags_WidthStretch, 1.0f);
-        ImGui::TableSetupColumn("VSlice", ImGuiTableColumnFlags_WidthStretch, 0.65f);
+      static const char* kCamModes[] = {
+        "Off",
+        "Full Camera",
+        "Lat/Lon",
+        "Height",
+        "Lat/Lon/Ht"
+      };
+      static const char* kSubModes[] = {
+        "Off",
+        "Same Source",
+        "All Sources"
+      };
+
+      ImGuiTableFlags tf = ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp;
+      if (ImGui::BeginTable("##sync_grp_table", 5, tf)) {
+        ImGui::TableSetupColumn("Group", ImGuiTableColumnFlags_WidthStretch, 1.35f);
+        ImGui::TableSetupColumn("Camera", ImGuiTableColumnFlags_WidthStretch, 1.10f);
+        ImGui::TableSetupColumn("Time", ImGuiTableColumnFlags_WidthFixed, 50.0f * uiScale);
+        ImGui::TableSetupColumn("Subtype / Layer", ImGuiTableColumnFlags_WidthStretch, 1.05f);
+        ImGui::TableSetupColumn("Cursor", ImGuiTableColumnFlags_WidthFixed, 56.0f * uiScale);
         ImGui::TableHeadersRow();
 
         for (int g = 0; g < 10; ++g) {
@@ -808,29 +820,47 @@ void wg_PrefsDialog::drawActivePage(PrefsDialogContext& ctx, bool filterMatchesL
           }
 
           ImGui::TableSetColumnIndex(0);
-          const bool rowSel = (mySelectedGroupIdx == g);
-          if (ImGui::Selectable(gLabel, rowSel, ImGuiSelectableFlags_AllowOverlap)) {
-            mySelectedGroupIdx = g;
-          }
+          ImGui::AlignTextToFramePadding();
+          ImGui::TextUnformatted(gLabel);
 
           ImGui::TableSetColumnIndex(1);
-          bool camOn = (sg.howToSyncCamera > 0);
-          if (ImGui::Checkbox("##cam", &camOn)) {
-            sg.howToSyncCamera = camOn ? 1 : 0;
-            mySelectedGroupIdx = g;
+          sg.howToSyncCamera = std::clamp(sg.howToSyncCamera, 0, 4);
+          ImGui::SetNextItemWidth(-FLT_MIN);
+          ImGui::Combo("##cam", &sg.howToSyncCamera, kCamModes, 5);
+          if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Off: independent cameras\n"
+                              "Full Camera: pan, zoom, tilt, rotation, and projection\n"
+                              "Lat/Lon: pan only\n"
+                              "Height: zoom only\n"
+                              "Lat/Lon/Ht: pan and zoom with independent 3D tilt/rotation");
           }
 
           ImGui::TableSetColumnIndex(2);
-          if (ImGui::Checkbox("##tm", &sg.syncTime)) mySelectedGroupIdx = g;
+          ImGui::SetCursorPosX(ImGui::GetCursorPosX() +
+                               std::max(0.0f, (ImGui::GetContentRegionAvail().x - ImGui::GetFrameHeight()) * 0.5f));
+          ImGui::Checkbox("##tm", &sg.syncTime);
+          if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Sync displayed product time (and Time-Height subtime) across windows in this group.");
+          }
 
           ImGui::TableSetColumnIndex(3);
-          if (ImGui::Checkbox("##sub", &sg.syncSubtype)) mySelectedGroupIdx = g;
+          int subMode = sg.syncSources ? 2 : (sg.syncSubtype ? 1 : 0);
+          ImGui::SetNextItemWidth(-FLT_MIN);
+          if (ImGui::Combo("##sub", &subMode, kSubModes, 3)) {
+            sg.syncSubtype = (subMode == 1);
+            sg.syncSources = (subMode == 2);
+          }
+          if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Sync selected tilt/subtype and 3D LatLonHeightGrid height layer across windows in this group.");
+          }
 
           ImGui::TableSetColumnIndex(4);
-          if (ImGui::Checkbox("##src", &sg.syncSources)) mySelectedGroupIdx = g;
-
-          ImGui::TableSetColumnIndex(5);
-          if (ImGui::Checkbox("##vs", &sg.syncVSlice)) mySelectedGroupIdx = g;
+          ImGui::SetCursorPosX(ImGui::GetCursorPosX() +
+                               std::max(0.0f, (ImGui::GetContentRegionAvail().x - ImGui::GetFrameHeight()) * 0.5f));
+          ImGui::Checkbox("##cur", &sg.syncCursor);
+          if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Share hover readout location and 2D Table Mouse-mode tracking across windows in this group.");
+          }
 
           ImGui::PopID();
         }
@@ -838,18 +868,9 @@ void wg_PrefsDialog::drawActivePage(PrefsDialogContext& ctx, bool filterMatchesL
       }
 
       ImGui::Spacing();
-      static const char* kCamModes[] = {
-        "None -- Cameras in group are not linked",
-        "Full Camera -- Lat/Lon/Height/Tilt/Rotation",
-        "Lat/Lon Only",
-        "Height Only",
-        "Lat/Lon/Height Only"
-      };
-      int& curMode = ctx.syncGroups[std::clamp(mySelectedGroupIdx, 0, 9)].howToSyncCamera;
-      curMode = std::clamp(curMode, 0, 4);
-      ImGui::Text("Selected Group: Group %c", static_cast<char>('A' + std::clamp(mySelectedGroupIdx, 0, 9)));
-      ImGui::SetNextItemWidth(std::min(420.0f * uiScale, colAvail * 0.72f));
-      ImGui::Combo("Camera sync type", &curMode, kCamModes, 5);
+      ImGui::PushTextWrapPos(0.0f);
+      ImGui::TextDisabled("Assign windows via right-click -> Set Group. Vertical Slice is shared across all windows.");
+      ImGui::PopTextWrapPos();
       break;
     }
 

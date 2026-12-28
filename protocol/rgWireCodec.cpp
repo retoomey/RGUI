@@ -427,6 +427,121 @@ bool readHeightGrid(BinReader& r, std::shared_ptr<RgHeightGridData>& outHg)
   return true;
 }
 
+void writeTimeHeight(BinWriter& w, const RgTimeHeightData& th)
+{
+  w.writeF64(th.location.latDeg);
+  w.writeF64(th.location.lonDeg);
+  w.writeF64(th.location.heightKm);
+  w.writeI64(th.baseTime.epochSec);
+  w.writeU32(static_cast<uint32_t>(th.numTimes));
+  w.writeU32(static_cast<uint32_t>(th.numHeights));
+  w.writeF32Vec(th.timeOffsetsSec);
+  w.writeF32Vec(th.heightsKm);
+  w.writeF32Vec(th.values);
+}
+
+bool readTimeHeight(BinReader& r, std::shared_ptr<RgTimeHeightData>& outTh)
+{
+  auto th = std::make_shared<RgTimeHeightData>();
+  uint32_t nTimes = 0, nHeights = 0;
+  if (!r.readF64(th->location.latDeg) ||
+      !r.readF64(th->location.lonDeg) ||
+      !r.readF64(th->location.heightKm) ||
+      !r.readI64(th->baseTime.epochSec) ||
+      !r.readU32(nTimes) ||
+      !r.readU32(nHeights)) {
+    return false;
+  }
+  if (nTimes == 0 || nHeights == 0 || nTimes > 65536u || nHeights > 65536u) {
+    return false;
+  }
+  th->numTimes = nTimes;
+  th->numHeights = nHeights;
+  if (!r.readF32Vec(th->timeOffsetsSec, 65536u) || th->timeOffsetsSec.size() != nTimes) {
+    return false;
+  }
+  if (!r.readF32Vec(th->heightsKm, 65536u) || th->heightsKm.size() != nHeights) {
+    return false;
+  }
+  if (!r.readF32Vec(th->values) ||
+      th->values.size() != static_cast<size_t>(nTimes) * static_cast<size_t>(nHeights)) {
+    return false;
+  }
+  outTh = std::move(th);
+  return true;
+}
+
+void writeDataTable(BinWriter& w, const RgDataTableData& tab)
+{
+  w.writeF64(tab.origin.latDeg);
+  w.writeF64(tab.origin.lonDeg);
+  w.writeF64(tab.origin.heightKm);
+  w.writeI64(tab.time.epochSec);
+  w.writeU32(static_cast<uint32_t>(tab.numRows));
+  w.writeU32(static_cast<uint32_t>(tab.columns.size()));
+  for (const auto& col : tab.columns) {
+    w.writeString(col.name);
+    w.writeString(col.units);
+    w.writeU8(static_cast<uint8_t>(col.type));
+    if (col.type == RgTableColumn::Type::Integer) {
+      w.writeU32(static_cast<uint32_t>(col.intVals.size()));
+      for (int32_t v : col.intVals) w.writeI32(v);
+    } else if (col.type == RgTableColumn::Type::Float) {
+      w.writeF32Vec(col.floatVals);
+    } else {
+      w.writeU32(static_cast<uint32_t>(col.strVals.size()));
+      for (const std::string& s : col.strVals) w.writeString(s);
+    }
+  }
+}
+
+bool readDataTable(BinReader& r, std::shared_ptr<RgDataTableData>& outTab)
+{
+  auto tab = std::make_shared<RgDataTableData>();
+  uint32_t nRows = 0, nCols = 0;
+  if (!r.readF64(tab->origin.latDeg) ||
+      !r.readF64(tab->origin.lonDeg) ||
+      !r.readF64(tab->origin.heightKm) ||
+      !r.readI64(tab->time.epochSec) ||
+      !r.readU32(nRows) ||
+      !r.readU32(nCols)) {
+    return false;
+  }
+  if (nCols == 0 || nCols > 512u || nRows > 1000000u) return false;
+  tab->numRows = nRows;
+  tab->columns.reserve(nCols);
+  for (uint32_t c = 0; c < nCols; ++c) {
+    RgTableColumn col;
+    uint8_t typeTag = 0;
+    if (!r.readString(col.name) || !r.readString(col.units) || !r.readU8(typeTag)) {
+      return false;
+    }
+    if (typeTag > static_cast<uint8_t>(RgTableColumn::Type::String)) return false;
+    col.type = static_cast<RgTableColumn::Type>(typeTag);
+    if (col.type == RgTableColumn::Type::Integer) {
+      uint32_t n = 0;
+      if (!r.readU32(n) || n > 1000000u) return false;
+      col.intVals.resize(n);
+      for (uint32_t i = 0; i < n; ++i) {
+        if (!r.readI32(col.intVals[i])) return false;
+      }
+    } else if (col.type == RgTableColumn::Type::Float) {
+      if (!r.readF32Vec(col.floatVals, 1000000u)) return false;
+    } else {
+      uint32_t n = 0;
+      if (!r.readU32(n) || n > 1000000u) return false;
+      col.strVals.resize(n);
+      for (uint32_t i = 0; i < n; ++i) {
+        if (!r.readString(col.strVals[i])) return false;
+      }
+    }
+    tab->columns.push_back(std::move(col));
+  }
+  tab->detectSemanticColumns();
+  outTab = std::move(tab);
+  return true;
+}
+
 bool unwrapPayload(const uint8_t* data, size_t size, std::vector<uint8_t>& tmp,
                    const uint8_t*& outPtr, size_t& outLen)
 {
@@ -622,6 +737,12 @@ bool rgEncodeProductBinary(const RgProductData& data, std::vector<uint8_t>& outG
   } else if (data.kind == RgProductData::Kind::LatLonHeightGrid && data.heightGrid) {
     w.writeU8(3);
     writeHeightGrid(w, *data.heightGrid);
+  } else if (data.kind == RgProductData::Kind::TimeHeightGrid && data.timeHeight) {
+    w.writeU8(4);
+    writeTimeHeight(w, *data.timeHeight);
+  } else if (data.kind == RgProductData::Kind::DataTable && data.dataTable) {
+    w.writeU8(5);
+    writeDataTable(w, *data.dataTable);
   } else {
     w.writeU8(0);
   }
@@ -646,7 +767,7 @@ bool rgDecodeProductBinary(const uint8_t* data, size_t size, RgProductData& outD
       !r.readU8(kind)) {
     return false;
   }
-  if (kind > static_cast<uint8_t>(RgProductData::Kind::LatLonHeightGrid)) return false;
+  if (kind > static_cast<uint8_t>(RgProductData::Kind::DataTable)) return false;
   outData.kind = static_cast<RgProductData::Kind>(kind);
 
   if (!r.readString(outData.typeName) ||
@@ -670,6 +791,12 @@ bool rgDecodeProductBinary(const uint8_t* data, size_t size, RgProductData& outD
   } else if (payloadTag == 3) {
     if (!readHeightGrid(r, outData.heightGrid)) return false;
     outData.kind = RgProductData::Kind::LatLonHeightGrid;
+  } else if (payloadTag == 4) {
+    if (!readTimeHeight(r, outData.timeHeight)) return false;
+    outData.kind = RgProductData::Kind::TimeHeightGrid;
+  } else if (payloadTag == 5) {
+    if (!readDataTable(r, outData.dataTable)) return false;
+    outData.kind = RgProductData::Kind::DataTable;
   } else if (payloadTag != 0) {
     return false;
   }

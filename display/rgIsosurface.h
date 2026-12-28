@@ -76,6 +76,7 @@ struct IsoBoxState
   // Tool & sampling controls
   bool enabled = false;
   bool showChartPanel = true;
+  bool fullPaneMode = false;
   bool showWorldIso = true;
   bool showBox = true;
   bool interpolate = true;
@@ -87,7 +88,7 @@ struct IsoBoxState
   // Dedicated 3D Chart Panel state
   float chartYawDeg = -35.0f;
   float chartPitchDeg = 28.0f;
-  float chartDist = 3.5f;
+  float chartDist = 2.9f;
   float chartPanX = 0.0f;
   float chartPanY = 0.0f;
   float chartZScale = 3.5f;
@@ -169,7 +170,7 @@ struct IsoBoxState
   void computeChartExtents(float& hx, float& hy, float& hz,
                            double* outWidthKm = nullptr, double* outDepthKm = nullptr) const;
   IsoChartCameraFrame buildChartCamera(int viewW, int viewH) const;
-  void resetChartCamera(float yawDeg = -35.0f, float pitchDeg = 28.0f, float dist = 3.5f);
+  void resetChartCamera(float yawDeg = -35.0f, float pitchDeg = 28.0f, float dist = 2.9f);
   void projectSlotChartMesh(int slotIdx);
   void rebuildFloorComposite(const LoadedVolume& vol);
   void rebuildBoxWireframe(bool flatMode, int heightScale);

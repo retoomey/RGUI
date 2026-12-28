@@ -732,10 +732,14 @@ void wg_App::drawModals()
     ImGui::EndPopup();
   }
 
-  // Export Tool Screenshot (PNG) Modal — shared by Vertical Slice and Isosurface Chart
+  // Export Tool Screenshot (PNG) Modal — shared by Vertical Slice, Isosurface, Time-Height, and Trend Charts
   const char* pngModalTitle = (myToolPngTarget == ToolPngTarget::Isosurface)
     ? "Export Isosurface Screenshot"
-    : "Export VSlice Screenshot";
+    : ((myToolPngTarget == ToolPngTarget::TimeHeight)
+         ? "Export Time-Height Screenshot"
+         : ((myToolPngTarget == ToolPngTarget::DataTableTrend)
+              ? "Export Trend Screenshot"
+              : "Export VSlice Screenshot"));
   if (myShowVSlicePngModal) {
     ImGui::OpenPopup(pngModalTitle);
     myShowVSlicePngModal = false;
@@ -743,6 +747,8 @@ void wg_App::drawModals()
   ImGui::SetNextWindowPos(vp->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
   if (ImGui::BeginPopupModal(pngModalTitle, nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
     const bool isIsoTarget = (myToolPngTarget == ToolPngTarget::Isosurface);
+    const bool isThTarget = (myToolPngTarget == ToolPngTarget::TimeHeight);
+    const bool isTrendTarget = (myToolPngTarget == ToolPngTarget::DataTableTrend);
     const DisplayPane* vsPane = nullptr;
     for (const auto& p : myPanes) {
       if (p.id == myVSlicePngPaneId) {
@@ -753,11 +759,19 @@ void wg_App::drawModals()
     if (myPlatform.isWebPlatform()) {
       ImGui::TextDisabled(isIsoTarget
                             ? "Triggers a browser PNG download of the 3D Isosurface Chart."
-                            : "Triggers a browser PNG download of the 2D Vertical Slice.");
+                            : (isThTarget
+                                 ? "Triggers a browser PNG download of the Time-Height Chart."
+                                 : (isTrendTarget
+                                      ? "Triggers a browser PNG download of the Cell Trend Chart."
+                                      : "Triggers a browser PNG download of the 2D Vertical Slice.")));
     } else {
       ImGui::TextUnformatted(isIsoTarget
                                ? "Save 3D Isosurface Chart screenshot as PNG (or .ppm):"
-                               : "Save 2D Vertical Slice screenshot as PNG (or .ppm):");
+                               : (isThTarget
+                                    ? "Save Time-Height Chart screenshot as PNG (or .ppm):"
+                                    : (isTrendTarget
+                                         ? "Save Cell Trend Chart screenshot as PNG (or .ppm):"
+                                         : "Save 2D Vertical Slice screenshot as PNG (or .ppm):")));
     }
     ImGui::SetNextItemWidth(std::min(430.0f * s, vp->WorkSize.x * 0.75f));
     if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
@@ -769,6 +783,14 @@ void wg_App::drawModals()
     if (isIsoTarget) {
       ImGui::RadioButton("Chart Canvas Only (clean figure)##isopng_canvas", &myIsoPngRegion, 0);
       ImGui::RadioButton("Full Panel (title & toolbar)##isopng_full", &myIsoPngRegion, 1);
+    } else if (isThTarget) {
+      ImGui::RadioButton("Chart + Axes (no toolbar)##thpng_notb", &myTimeHeightPngRegion, 0);
+      ImGui::RadioButton("Full Panel (with toolbar)##thpng_full", &myTimeHeightPngRegion, 1);
+      ImGui::RadioButton("Data Area Only##thpng_data", &myTimeHeightPngRegion, 2);
+    } else if (isTrendTarget) {
+      ImGui::RadioButton("Chart + Axes (no toolbar)##trpng_notb", &myTrendPngRegion, 0);
+      ImGui::RadioButton("Full Panel (with toolbar)##trpng_full", &myTrendPngRegion, 1);
+      ImGui::RadioButton("Plot Area Only##trpng_plot", &myTrendPngRegion, 2);
     } else {
       ImGui::RadioButton("Full VSlice Panel (axes & labels)##vspng_full", &myVSlicePngRegion, 0);
       ImGui::RadioButton("Data Area Only##vspng_data", &myVSlicePngRegion, 1);
@@ -787,6 +809,24 @@ void wg_App::drawModals()
       float w = 0.0f, h = 0.0f;
       if (isIsoTarget) {
         const SliceRect2f& rc = (myIsoPngRegion == 1) ? vsPane->iso.lastIsoViewRect : vsPane->iso.lastIsoCanvasRect;
+        if (rc.valid()) {
+          w = rc.x1 - rc.x0;
+          h = rc.y1 - rc.y0;
+        }
+      } else if (isThTarget) {
+        const SliceRect2f& rc = (myTimeHeightPngRegion == 1)
+          ? vsPane->timeHeight.lastViewRect
+          : ((myTimeHeightPngRegion == 2) ? vsPane->timeHeight.lastDataRect
+                                          : vsPane->timeHeight.lastChartNoToolbarRect);
+        if (rc.valid()) {
+          w = rc.x1 - rc.x0;
+          h = rc.y1 - rc.y0;
+        }
+      } else if (isTrendTarget) {
+        const SliceRect2f& rc = (myTrendPngRegion == 1)
+          ? vsPane->dataTable.lastTrendViewRect
+          : ((myTrendPngRegion == 2) ? vsPane->dataTable.lastTrendPlotRect
+                                     : vsPane->dataTable.lastTrendNoToolbarRect);
         if (rc.valid()) {
           w = rc.x1 - rc.x0;
           h = rc.y1 - rc.y0;
@@ -839,6 +879,16 @@ void wg_App::drawModals()
           myPendingSnapshot.region = (myIsoPngRegion == 1)
             ? SnapshotRegion::IsoChartPanelFull
             : SnapshotRegion::IsoChartCanvasOnly;
+        } else if (isThTarget) {
+          myPendingSnapshot.region = (myTimeHeightPngRegion == 1)
+            ? SnapshotRegion::TimeHeightPanelFull
+            : ((myTimeHeightPngRegion == 2) ? SnapshotRegion::TimeHeightDataOnly
+                                            : SnapshotRegion::TimeHeightChartNoToolbar);
+        } else if (isTrendTarget) {
+          myPendingSnapshot.region = (myTrendPngRegion == 1)
+            ? SnapshotRegion::DataTableTrendFull
+            : ((myTrendPngRegion == 2) ? SnapshotRegion::DataTableTrendPlotOnly
+                                       : SnapshotRegion::DataTableTrendNoToolbar);
         } else if (myVSlicePngRegion == 1) {
           myPendingSnapshot.region = SnapshotRegion::VSliceDataOnly;
         } else if (myVSlicePngHideHeightBar) {
@@ -1149,6 +1199,667 @@ void wg_App::drawModals()
     }
     ImGui::SameLine();
     if (ImGui::Button("Cancel##isopy_cancel", ImVec2(modalBtnW("Cancel"), 0.0f))) {
+      ImGui::CloseCurrentPopup();
+    }
+    ImGui::EndPopup();
+  }
+
+  // Export Time-Height to Python / Matplotlib Modal
+  if (myShowTimeHeightPyModal) {
+    ImGui::OpenPopup("Export Time-Height to Python / Matplotlib");
+    myShowTimeHeightPyModal = false;
+  }
+  ImGui::SetNextWindowPos(vp->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+  if (ImGui::BeginPopupModal("Export Time-Height to Python / Matplotlib", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+    const DisplayPane* thPane = nullptr;
+    for (const auto& p : myPanes) {
+      if (p.id == myTimeHeightPyPaneId) {
+        thPane = &p;
+        break;
+      }
+    }
+    if (myPlatform.isWebPlatform()) {
+      ImGui::TextDisabled("Downloads a self-contained Time-Height .py script (requires numpy + matplotlib).");
+    } else {
+      ImGui::TextUnformatted("Save self-contained Python/Matplotlib Time-Height script (.py):");
+    }
+    ImGui::SetNextItemWidth(std::min(430.0f * s, vp->WorkSize.x * 0.75f));
+    if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
+    const bool enterPressed = ImGui::InputText("Filename##thpy_file", myTimeHeightPyPathBuf,
+                                               sizeof(myTimeHeightPyPathBuf),
+                                               ImGuiInputTextFlags_EnterReturnsTrue);
+
+    ImGui::Spacing();
+    if (ImGui::BeginTable("##thpy_opts_tbl", 2, ImGuiTableFlags_None)) {
+      ImGui::TableSetupColumn("##thpy_lbl", ImGuiTableColumnFlags_WidthFixed, 130.0f * s);
+      ImGui::TableSetupColumn("##thpy_val", ImGuiTableColumnFlags_WidthStretch);
+
+      ImGui::TableNextRow();
+      ImGui::TableSetColumnIndex(0);
+      ImGui::AlignTextToFramePadding();
+      ImGui::TextUnformatted("Style:");
+      ImGui::TableSetColumnIndex(1);
+      static const char* kThemes[] = { "Paper (White Background)", "Screen (Dark Background)" };
+      ImGui::SetNextItemWidth(230.0f * s);
+      ImGui::Combo("##thpy_theme", &myTimeHeightPyOpts.theme, kThemes, 2);
+
+      ImGui::TableNextRow();
+      ImGui::TableSetColumnIndex(0);
+      ImGui::AlignTextToFramePadding();
+      ImGui::TextUnformatted("Default Output:");
+      ImGui::TableSetColumnIndex(1);
+      static const char* kFmts[] = { "PNG (Raster)", "PDF (Vector)", "SVG (Vector)", "Interactive Window" };
+      ImGui::SetNextItemWidth(160.0f * s);
+      ImGui::Combo("##thpy_fmt", &myTimeHeightPyOpts.defaultFormat, kFmts, 4);
+      if (myTimeHeightPyOpts.defaultFormat == 0) {
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(76.0f * s);
+        ImGui::InputInt("DPI##thpy_dpi", &myTimeHeightPyOpts.dpi, 0, 0);
+        myTimeHeightPyOpts.dpi = std::clamp(myTimeHeightPyOpts.dpi, 72, 1200);
+      }
+
+      ImGui::TableNextRow();
+      ImGui::TableSetColumnIndex(0);
+      ImGui::AlignTextToFramePadding();
+      ImGui::TextUnformatted("Figure Size (in):");
+      ImGui::TableSetColumnIndex(1);
+      ImGui::SetNextItemWidth(90.0f * s);
+      ImGui::InputFloat("W##thpy_fw", &myTimeHeightPyOpts.figWidthIn, 0.0f, 0.0f, "%.1f");
+      ImGui::SameLine();
+      ImGui::SetNextItemWidth(90.0f * s);
+      ImGui::InputFloat("H##thpy_fh", &myTimeHeightPyOpts.figHeightIn, 0.0f, 0.0f, "%.1f");
+      myTimeHeightPyOpts.figWidthIn = std::clamp(myTimeHeightPyOpts.figWidthIn, 2.0f, 24.0f);
+      myTimeHeightPyOpts.figHeightIn = std::clamp(myTimeHeightPyOpts.figHeightIn, 2.0f, 24.0f);
+
+      ImGui::TableNextRow();
+      ImGui::TableSetColumnIndex(0);
+      ImGui::AlignTextToFramePadding();
+      ImGui::TextUnformatted("Height Units:");
+      ImGui::TableSetColumnIndex(1);
+      int unitIdx = myTimeHeightPyOpts.englishUnits ? 1 : 0;
+      static const char* kUnits[] = { "Metric (km)", "English (kft)" };
+      ImGui::SetNextItemWidth(170.0f * s);
+      if (ImGui::Combo("##thpy_units", &unitIdx, kUnits, 2)) {
+        myTimeHeightPyOpts.englishUnits = (unitIdx == 1);
+      }
+
+      ImGui::TableNextRow();
+      ImGui::TableSetColumnIndex(0);
+      ImGui::AlignTextToFramePadding();
+      ImGui::TextUnformatted("Time Axis:");
+      ImGui::TableSetColumnIndex(1);
+      int timeIdx = myTimeHeightPyOpts.relativeTimeAxis ? 1 : 0;
+      static const char* kTimeModes[] = { "UTC Clock", "Relative (+min)" };
+      ImGui::SetNextItemWidth(170.0f * s);
+      if (ImGui::Combo("##thpy_time", &timeIdx, kTimeModes, 2)) {
+        myTimeHeightPyOpts.relativeTimeAxis = (timeIdx == 1);
+      }
+
+      ImGui::TableNextRow();
+      ImGui::TableSetColumnIndex(0);
+      ImGui::AlignTextToFramePadding();
+      ImGui::TextUnformatted("Rendering:");
+      ImGui::TableSetColumnIndex(1);
+      int interpIdx = myTimeHeightPyOpts.linearInterp ? 1 : 0;
+      static const char* kInterpModes[] = { "Cell (Voronoi)", "Linear (Bilinear)" };
+      ImGui::SetNextItemWidth(170.0f * s);
+      if (ImGui::Combo("##thpy_interp", &interpIdx, kInterpModes, 2)) {
+        myTimeHeightPyOpts.linearInterp = (interpIdx == 1);
+      }
+
+      ImGui::TableNextRow();
+      ImGui::TableSetColumnIndex(0);
+      ImGui::AlignTextToFramePadding();
+      ImGui::TextUnformatted("Custom Title:");
+      ImGui::TableSetColumnIndex(1);
+      ImGui::SetNextItemWidth(260.0f * s);
+      ImGui::InputTextWithHint("##thpy_title_txt", "Auto (Source - Product + Station)",
+                               myTimeHeightPyTitleBuf, sizeof(myTimeHeightPyTitleBuf));
+
+      ImGui::EndTable();
+    }
+
+    ImGui::Spacing();
+    if (ImGui::BeginTable("##thpy_chk_tbl", 2, ImGuiTableFlags_None)) {
+      ImGui::TableNextRow();
+      ImGui::TableSetColumnIndex(0);
+      ImGui::Checkbox("Colorbar##thpy_cbar", &myTimeHeightPyOpts.includeColorbar);
+      ImGui::TableSetColumnIndex(1);
+      ImGui::Checkbox("Grid lines##thpy_grid", &myTimeHeightPyOpts.includeGrid);
+
+      ImGui::TableNextRow();
+      ImGui::TableSetColumnIndex(0);
+      ImGui::Checkbox("Title & station metadata##thpy_title", &myTimeHeightPyOpts.includeMetadataTitle);
+      ImGui::TableSetColumnIndex(1);
+      ImGui::Checkbox("Use RGUI colormap##thpy_cmap", &myTimeHeightPyOpts.useRguiColormap);
+
+      ImGui::TableNextRow();
+      ImGui::TableSetColumnIndex(0);
+      ImGui::Checkbox("Mask time gaps##thpy_gaps", &myTimeHeightPyOpts.maskTimeGaps);
+      ImGui::TableSetColumnIndex(1);
+      ImGui::Checkbox("Match current zoom window##thpy_zoom", &myTimeHeightPyOpts.exportCurrentZoom);
+
+      ImGui::EndTable();
+    }
+
+    if (thPane) {
+      if (const LoadedProduct* thLp = const_cast<wg_App*>(this)->findPaneTimeHeightProduct(*thPane);
+          thLp && thLp->data.timeHeight && thLp->data.timeHeight->valid()) {
+        ImGui::TextDisabled("Embedded grid: %zu times x %zu heights",
+                            thLp->data.timeHeight->numTimes,
+                            thLp->data.timeHeight->numHeights);
+      }
+    }
+
+    if (!myTimeHeightPyError.empty()) {
+      ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.35f, 1.0f), "%s", myTimeHeightPyError.c_str());
+    }
+
+    ImGui::Spacing();
+    if (enterPressed || ImGui::Button("Export##thpy_export", ImVec2(modalBtnW("Export"), 0.0f))) {
+      if (!thPane) {
+        myTimeHeightPyError = "Source display pane is no longer open.";
+      } else if (executeTimeHeightPythonExport(*thPane, myTimeHeightPyPathBuf, myTimeHeightPyError)) {
+        ImGui::CloseCurrentPopup();
+      }
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Cancel##thpy_cancel", ImVec2(modalBtnW("Cancel"), 0.0f))) {
+      ImGui::CloseCurrentPopup();
+    }
+    ImGui::EndPopup();
+  }
+
+  // Export Cell Trend to Python / Matplotlib Modal
+  if (myShowTrendPyModal) {
+    ImGui::OpenPopup("Export Cell Trend to Python / Matplotlib");
+    myShowTrendPyModal = false;
+  }
+  ImGui::SetNextWindowPos(vp->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+  if (ImGui::BeginPopupModal("Export Cell Trend to Python / Matplotlib", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+    const DisplayPane* trPane = nullptr;
+    for (const auto& p : myPanes) {
+      if (p.id == myTrendPyPaneId) {
+        trPane = &p;
+        break;
+      }
+    }
+    if (myPlatform.isWebPlatform()) {
+      ImGui::TextDisabled("Downloads a self-contained cell trend .py script (requires numpy + matplotlib).");
+    } else {
+      ImGui::TextUnformatted("Save self-contained Python/Matplotlib Cell Trend script (.py):");
+    }
+    ImGui::SetNextItemWidth(std::min(430.0f * s, vp->WorkSize.x * 0.75f));
+    if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
+    const bool enterPressed = ImGui::InputText("Filename##trpy_file", myTrendPyPathBuf,
+                                               sizeof(myTrendPyPathBuf),
+                                               ImGuiInputTextFlags_EnterReturnsTrue);
+
+    ImGui::Spacing();
+    if (ImGui::BeginTable("##trpy_opts_tbl", 2, ImGuiTableFlags_None)) {
+      ImGui::TableSetupColumn("##trpy_lbl", ImGuiTableColumnFlags_WidthFixed, 130.0f * s);
+      ImGui::TableSetupColumn("##trpy_val", ImGuiTableColumnFlags_WidthStretch);
+
+      ImGui::TableNextRow();
+      ImGui::TableSetColumnIndex(0);
+      ImGui::AlignTextToFramePadding();
+      ImGui::TextUnformatted("Style:");
+      ImGui::TableSetColumnIndex(1);
+      static const char* kThemes[] = { "Paper (White Background)", "Screen (Dark Background)" };
+      ImGui::SetNextItemWidth(230.0f * s);
+      ImGui::Combo("##trpy_theme", &myTrendPyOpts.theme, kThemes, 2);
+
+      ImGui::TableNextRow();
+      ImGui::TableSetColumnIndex(0);
+      ImGui::AlignTextToFramePadding();
+      ImGui::TextUnformatted("Default Output:");
+      ImGui::TableSetColumnIndex(1);
+      static const char* kFmts[] = { "PNG (Raster)", "PDF (Vector)", "SVG (Vector)", "Interactive Window" };
+      ImGui::SetNextItemWidth(160.0f * s);
+      ImGui::Combo("##trpy_fmt", &myTrendPyOpts.defaultFormat, kFmts, 4);
+      if (myTrendPyOpts.defaultFormat == 0) {
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(76.0f * s);
+        ImGui::InputInt("DPI##trpy_dpi", &myTrendPyOpts.dpi, 0, 0);
+        myTrendPyOpts.dpi = std::clamp(myTrendPyOpts.dpi, 72, 1200);
+      }
+
+      ImGui::TableNextRow();
+      ImGui::TableSetColumnIndex(0);
+      ImGui::AlignTextToFramePadding();
+      ImGui::TextUnformatted("Figure Size (in):");
+      ImGui::TableSetColumnIndex(1);
+      ImGui::SetNextItemWidth(90.0f * s);
+      ImGui::InputFloat("W##trpy_fw", &myTrendPyOpts.figWidthIn, 0.0f, 0.0f, "%.1f");
+      ImGui::SameLine();
+      ImGui::SetNextItemWidth(90.0f * s);
+      ImGui::InputFloat("H##trpy_fh", &myTrendPyOpts.figHeightIn, 0.0f, 0.0f, "%.1f");
+      myTrendPyOpts.figWidthIn = std::clamp(myTrendPyOpts.figWidthIn, 2.0f, 24.0f);
+      myTrendPyOpts.figHeightIn = std::clamp(myTrendPyOpts.figHeightIn, 2.0f, 24.0f);
+
+      ImGui::TableNextRow();
+      ImGui::TableSetColumnIndex(0);
+      ImGui::AlignTextToFramePadding();
+      ImGui::TextUnformatted("Custom Title:");
+      ImGui::TableSetColumnIndex(1);
+      ImGui::SetNextItemWidth(260.0f * s);
+      ImGui::InputTextWithHint("##trpy_title_txt", "Auto (Source - Product | Cell ID)",
+                               myTrendPyTitleBuf, sizeof(myTrendPyTitleBuf));
+
+      ImGui::EndTable();
+    }
+
+    ImGui::Spacing();
+    if (ImGui::BeginTable("##trpy_chk_tbl", 2, ImGuiTableFlags_None)) {
+      ImGui::TableNextRow();
+      ImGui::TableSetColumnIndex(0);
+      ImGui::Checkbox("Grid lines##trpy_grid", &myTrendPyOpts.includeGrid);
+      ImGui::TableSetColumnIndex(1);
+      ImGui::Checkbox("Legend##trpy_leg", &myTrendPyOpts.includeLegend);
+
+      ImGui::TableNextRow();
+      ImGui::TableSetColumnIndex(0);
+      ImGui::Checkbox("Current scan line##trpy_cur", &myTrendPyOpts.includeCurrentTimeLine);
+      ImGui::TableSetColumnIndex(1);
+      ImGui::Checkbox("Title & cell metadata##trpy_title", &myTrendPyOpts.includeMetadataTitle);
+      ImGui::EndTable();
+    }
+
+    if (trPane) {
+      const ProductLayer* dtLayer = nullptr;
+      const LoadedProduct* dtLoaded = const_cast<wg_App*>(this)->findPaneDataTableProduct(*trPane, &dtLayer);
+      if (dtLoaded && dtLayer) {
+        DataTableTrendSeries sPreview;
+        if (const_cast<wg_App*>(this)->buildDataTableCellTrend(*trPane, *dtLoaded, *dtLayer, sPreview)) {
+          ImGui::TextDisabled("Cell %s: %zu time point(s) (%d/%d frames loaded)",
+                              sPreview.cellId.c_str(), sPreview.samples.size(),
+                              sPreview.loadedFrames, sPreview.totalFrames);
+        }
+      }
+    }
+
+    if (!myTrendPyError.empty()) {
+      ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.35f, 1.0f), "%s", myTrendPyError.c_str());
+    }
+
+    ImGui::Spacing();
+    if (enterPressed || ImGui::Button("Export##trpy_export", ImVec2(modalBtnW("Export"), 0.0f))) {
+      if (!trPane) {
+        myTrendPyError = "Source display pane is no longer open.";
+      } else if (executeDataTableTrendPythonExport(*trPane, myTrendPyPathBuf, myTrendPyError)) {
+        ImGui::CloseCurrentPopup();
+      }
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Cancel##trpy_cancel", ImVec2(modalBtnW("Cancel"), 0.0f))) {
+      ImGui::CloseCurrentPopup();
+    }
+    ImGui::EndPopup();
+  }
+
+  // Export 2D Table as CSV Modal
+  if (myShowTable2DCsvModal) {
+    ImGui::OpenPopup("Export 2D Table as CSV");
+    myShowTable2DCsvModal = false;
+  }
+  ImGui::SetNextWindowPos(vp->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+  if (ImGui::BeginPopupModal("Export 2D Table as CSV", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+    const DisplayPane* t2Pane = nullptr;
+    for (const auto& p : myPanes) {
+      if (p.id == myTable2DCsvPaneId) {
+        t2Pane = &p;
+        break;
+      }
+    }
+    ImGui::TextUnformatted(myPlatform.isWebPlatform()
+                             ? "Download 2D Tracking Table data as CSV:"
+                             : "Save 2D Tracking Table data as CSV:");
+    ImGui::SetNextItemWidth(std::min(430.0f * s, vp->WorkSize.x * 0.75f));
+    if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
+    const bool enterPressed = ImGui::InputText("Filename##t2csv_file", myTable2DCsvPathBuf,
+                                               sizeof(myTable2DCsvPathBuf),
+                                               ImGuiInputTextFlags_EnterReturnsTrue);
+
+    ImGui::Spacing();
+    ImGui::TextUnformatted("Region:");
+    ImGui::RadioButton("Visible Window##t2csv_vis", &myTable2DCsvOpts.regionMode, 0);
+    ImGui::RadioButton("Centered on Tracked Cell##t2csv_ctr", &myTable2DCsvOpts.regionMode, 1);
+    if (myTable2DCsvOpts.regionMode == 1) {
+      ImGui::SameLine();
+      ImGui::SetNextItemWidth(68.0f * s);
+      ImGui::InputInt("Rows##t2csv_r", &myTable2DCsvOpts.centerRows, 0, 0);
+      ImGui::SameLine();
+      ImGui::SetNextItemWidth(68.0f * s);
+      ImGui::InputInt("Cols##t2csv_c", &myTable2DCsvOpts.centerCols, 0, 0);
+      myTable2DCsvOpts.centerRows = std::clamp(myTable2DCsvOpts.centerRows, 1, 500);
+      myTable2DCsvOpts.centerCols = std::clamp(myTable2DCsvOpts.centerCols, 1, 500);
+    }
+    ImGui::RadioButton("Full Product Grid##t2csv_full", &myTable2DCsvOpts.regionMode, 2);
+
+    if (t2Pane) {
+      const ProductLayer* tLayer = nullptr;
+      const LoadedProduct* tLoaded = const_cast<wg_App*>(this)->findPaneTableProduct(*t2Pane, &tLayer);
+      if (tLoaded && tLoaded->data.isValid()) {
+        size_t nRows = 0, nCols = 0;
+        productGridDimensions(tLoaded->data, nRows, nCols);
+        size_t r0 = 0, r1 = 0, c0 = 0, c1 = 0;
+        resolveTable2DWindow(t2Pane->table2D, nRows, nCols,
+                             myTable2DCsvOpts.regionMode,
+                             myTable2DCsvOpts.centerRows,
+                             myTable2DCsvOpts.centerCols,
+                             r0, r1, c0, c1);
+        const size_t cells = (r1 > r0 && c1 > c0) ? ((r1 - r0) * (c1 - c0)) : 0;
+        ImGui::TextDisabled("Export size: %zu rows x %zu cols (%zu cells)  [Grid: %zu x %zu]",
+                            r1 - r0, c1 - c0, cells, nRows, nCols);
+        if (cells > 200000) {
+          ImGui::TextColored(ImVec4(1.0f, 0.78f, 0.25f, 1.0f),
+                             "Large export (%zu cells) — may take a moment to write.", cells);
+        }
+      }
+    }
+
+    ImGui::Spacing();
+    ImGui::Checkbox("Include # metadata comment header##t2csv_meta", &myTable2DCsvOpts.includeMetadataHeader);
+    ImGui::Checkbox("Use display units (active colormap conversion)##t2csv_units", &myTable2DCsvOpts.useDisplayUnits);
+    const char* missingItems[] = { "Empty cell", "NaN", "-99900" };
+    ImGui::SetNextItemWidth(160.0f * s);
+    ImGui::Combo("Missing value##t2csv_miss", &myTable2DCsvOpts.missingMode, missingItems, 3);
+
+    if (!myTable2DCsvError.empty()) {
+      ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.35f, 1.0f), "%s", myTable2DCsvError.c_str());
+    }
+
+    ImGui::Spacing();
+    if (enterPressed || ImGui::Button("Export##t2csv_ok", ImVec2(modalBtnW("Export"), 0.0f))) {
+      if (!t2Pane) {
+        myTable2DCsvError = "Source display pane is no longer open.";
+      } else if (executeTable2DCsvExport(*t2Pane, myTable2DCsvPathBuf, myTable2DCsvError)) {
+        ImGui::CloseCurrentPopup();
+      }
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Cancel##t2csv_cancel", ImVec2(modalBtnW("Cancel"), 0.0f))) {
+      ImGui::CloseCurrentPopup();
+    }
+    ImGui::EndPopup();
+  }
+
+  // Export 2D Table Screenshot (PNG) Modal with Font Scaling & Built-in Live Preview
+  if (myShowTable2DPngModal) {
+    ImGui::OpenPopup("Export 2D Table Screenshot");
+    myShowTable2DPngModal = false;
+  }
+  ImGui::SetNextWindowPos(vp->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+  if (ImGui::BeginPopupModal("Export 2D Table Screenshot", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+    const DisplayPane* t2Pane = nullptr;
+    for (const auto& p : myPanes) {
+      if (p.id == myTable2DPngPaneId) {
+        t2Pane = &p;
+        break;
+      }
+    }
+
+    const float previewW = std::min(600.0f * s, vp->WorkSize.x * 0.72f);
+    const float previewH = std::min(290.0f * s, vp->WorkSize.y * 0.42f);
+    int fullW = 0, fullH = 0;
+    size_t prevRows = 0, prevCols = 0;
+
+    if (t2Pane) {
+      const ProductLayer* tLayer = nullptr;
+      const LoadedProduct* tLoaded = const_cast<wg_App*>(this)->findPaneTableProduct(*t2Pane, &tLayer);
+      if (tLoaded && tLoaded->data.isValid() && tLoaded->colorMap) {
+        const int hIdx = tLayer ? tLayer->heightLayerIdx : 0;
+        drawTable2DPngPreview(*t2Pane, *tLoaded, hIdx, tLayer,
+                              ImVec2(previewW, previewH),
+                              fullW, fullH, prevRows, prevCols);
+      } else {
+        ImGui::TextDisabled("No valid 2D table data loaded.");
+      }
+    }
+
+    ImGui::Checkbox("1:1 Scroll Preview##t2png_1to1", &myTable2DPngOpts.previewScroll1to1);
+    if (fullW > 0 && fullH > 0) {
+      ImGui::SameLine();
+      const float effFontSz = std::clamp(ImGui::GetFontSize() * myTable2DPngOpts.fontScale, 7.0f, 72.0f);
+      ImGui::TextDisabled("  |  Output: %d x %d px  |  %zu x %zu cells  |  Font %.1f px",
+                          fullW, fullH, prevRows, prevCols, effFontSz);
+      if (fullW > 8192 || fullH > 8192) {
+        ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.35f, 1.0f),
+                           "Exceeds 8192 px limit — reduce rows/cols or font scale.");
+      }
+    }
+
+    ImGui::Spacing();
+    ImGui::SetNextItemWidth(std::min(460.0f * s, previewW));
+    if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
+    const bool enterPressed = ImGui::InputText("Filename##t2png_file", myTable2DPngPathBuf,
+                                               sizeof(myTable2DPngPathBuf),
+                                               ImGuiInputTextFlags_EnterReturnsTrue);
+
+    ImGui::Spacing();
+    if (ImGui::BeginTable("##t2png_opts", 2, ImGuiTableFlags_SizingStretchProp)) {
+      ImGui::TableNextRow();
+      ImGui::TableSetColumnIndex(0);
+      ImGui::RadioButton("Visible Window##t2png_vis", &myTable2DPngOpts.regionMode, 0);
+      ImGui::SameLine();
+      ImGui::RadioButton("Centered##t2png_ctr", &myTable2DPngOpts.regionMode, 1);
+      if (myTable2DPngOpts.regionMode == 1) {
+        ImGui::SetNextItemWidth(64.0f * s);
+        ImGui::InputInt("Rows##t2png_r", &myTable2DPngOpts.centerRows, 0, 0);
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(64.0f * s);
+        ImGui::InputInt("Cols##t2png_c", &myTable2DPngOpts.centerCols, 0, 0);
+        myTable2DPngOpts.centerRows = std::clamp(myTable2DPngOpts.centerRows, 1, 120);
+        myTable2DPngOpts.centerCols = std::clamp(myTable2DPngOpts.centerCols, 1, 120);
+      }
+      ImGui::TableSetColumnIndex(1);
+      int themeIdx = myTable2DPngOpts.lightTheme ? 0 : 1;
+      ImGui::AlignTextToFramePadding();
+      ImGui::TextUnformatted("Theme:");
+      ImGui::SameLine();
+      if (ImGui::RadioButton("Paper Light##t2png_tl", &themeIdx, 0)) myTable2DPngOpts.lightTheme = true;
+      ImGui::SameLine();
+      if (ImGui::RadioButton("Dark##t2png_td", &themeIdx, 1)) myTable2DPngOpts.lightTheme = false;
+
+      ImGui::TableNextRow();
+      ImGui::TableSetColumnIndex(0);
+      ImGui::SetNextItemWidth(160.0f * s);
+      if (ImGui::SliderFloat("Font Scale##t2png_fs", &myTable2DPngOpts.fontScale, 0.60f, 2.50f, "%.2fx")) {
+        myTable2DPngOpts.fontScale = std::clamp(myTable2DPngOpts.fontScale, 0.60f, 2.50f);
+      }
+      ImGui::TableSetColumnIndex(1);
+      ImGui::SetNextItemWidth(62.0f * s);
+      ImGui::InputInt("Pad X##t2png_px", &myTable2DPngOpts.cellPadX, 1, 2);
+      ImGui::SameLine();
+      ImGui::SetNextItemWidth(62.0f * s);
+      ImGui::InputInt("Pad Y##t2png_py", &myTable2DPngOpts.cellPadY, 1, 2);
+      myTable2DPngOpts.cellPadX = std::clamp(myTable2DPngOpts.cellPadX, 1, 40);
+      myTable2DPngOpts.cellPadY = std::clamp(myTable2DPngOpts.cellPadY, 1, 30);
+
+      ImGui::TableNextRow();
+      ImGui::TableSetColumnIndex(0);
+      ImGui::Checkbox("Title bar##t2png_title", &myTable2DPngOpts.includeTitle);
+      ImGui::SameLine();
+      ImGui::Checkbox("Headers##t2png_hdr", &myTable2DPngOpts.includeHeaders);
+      ImGui::TableSetColumnIndex(1);
+      ImGui::Checkbox("Grid lines##t2png_grid", &myTable2DPngOpts.includeGridLines);
+      ImGui::SameLine();
+      ImGui::Checkbox("Track outline##t2png_trk", &myTable2DPngOpts.highlightTrackedCell);
+
+      ImGui::EndTable();
+    }
+
+    if (myTable2DPngOpts.includeTitle) {
+      ImGui::SetNextItemWidth(std::min(460.0f * s, previewW));
+      ImGui::InputTextWithHint("Custom Title##t2png_tt", "Auto (Source Product | Time | Layer)",
+                               myTable2DPngTitleBuf, sizeof(myTable2DPngTitleBuf));
+    }
+
+    if (!myTable2DPngError.empty()) {
+      ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.35f, 1.0f), "%s", myTable2DPngError.c_str());
+    }
+
+    ImGui::Spacing();
+    if (enterPressed || ImGui::Button("Save PNG##t2png_ok", ImVec2(modalBtnW("Save PNG"), 0.0f))) {
+      if (!t2Pane) {
+        myTable2DPngError = "Source display pane is no longer open.";
+      } else if (executeTable2DPngExport(*t2Pane, myTable2DPngPathBuf, myTable2DPngError)) {
+        ImGui::CloseCurrentPopup();
+      }
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Cancel##t2png_cancel", ImVec2(modalBtnW("Cancel"), 0.0f))) {
+      ImGui::CloseCurrentPopup();
+    }
+    ImGui::EndPopup();
+  }
+
+  // Export 2D Table to Python / Matplotlib Modal
+  if (myShowTable2DPyModal) {
+    ImGui::OpenPopup("Export 2D Table to Python / Matplotlib");
+    myShowTable2DPyModal = false;
+  }
+  ImGui::SetNextWindowPos(vp->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+  if (ImGui::BeginPopupModal("Export 2D Table to Python / Matplotlib", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+    const DisplayPane* t2Pane = nullptr;
+    for (const auto& p : myPanes) {
+      if (p.id == myTable2DPyPaneId) {
+        t2Pane = &p;
+        break;
+      }
+    }
+    ImGui::TextUnformatted(myPlatform.isWebPlatform()
+                             ? "Download standalone Python / Matplotlib table script (.py):"
+                             : "Save standalone Python / Matplotlib table script (.py):");
+    ImGui::SetNextItemWidth(std::min(430.0f * s, vp->WorkSize.x * 0.75f));
+    if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
+    const bool enterPressed = ImGui::InputText("Script File##t2py_file", myTable2DPyPathBuf,
+                                               sizeof(myTable2DPyPathBuf),
+                                               ImGuiInputTextFlags_EnterReturnsTrue);
+
+    ImGui::Spacing();
+    if (ImGui::BeginTable("##t2py_opts", 2, ImGuiTableFlags_None)) {
+      ImGui::TableNextRow();
+      ImGui::TableSetColumnIndex(0);
+      ImGui::AlignTextToFramePadding();
+      ImGui::TextUnformatted("Region:");
+      ImGui::TableSetColumnIndex(1);
+      ImGui::RadioButton("Visible##t2py_vis", &myTable2DPyOpts.regionMode, 0);
+      ImGui::SameLine();
+      ImGui::RadioButton("Centered##t2py_ctr", &myTable2DPyOpts.regionMode, 1);
+      if (myTable2DPyOpts.regionMode == 1) {
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(60.0f * s);
+        ImGui::InputInt("R##t2py_r", &myTable2DPyOpts.centerRows, 0, 0);
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(60.0f * s);
+        ImGui::InputInt("C##t2py_c", &myTable2DPyOpts.centerCols, 0, 0);
+        myTable2DPyOpts.centerRows = std::clamp(myTable2DPyOpts.centerRows, 3, 100);
+        myTable2DPyOpts.centerCols = std::clamp(myTable2DPyOpts.centerCols, 3, 100);
+      }
+
+      ImGui::TableNextRow();
+      ImGui::TableSetColumnIndex(0);
+      ImGui::AlignTextToFramePadding();
+      ImGui::TextUnformatted("Theme:");
+      ImGui::TableSetColumnIndex(1);
+      ImGui::RadioButton("Paper Light##t2py_tl", &myTable2DPyOpts.theme, 0);
+      ImGui::SameLine();
+      ImGui::RadioButton("Screen Dark##t2py_td", &myTable2DPyOpts.theme, 1);
+
+      ImGui::TableNextRow();
+      ImGui::TableSetColumnIndex(0);
+      ImGui::AlignTextToFramePadding();
+      ImGui::TextUnformatted("Default Output:");
+      ImGui::TableSetColumnIndex(1);
+      const char* fmtItems[] = { "PNG (300 DPI)", "PDF (Vector)", "SVG (Vector)", "Interactive Window" };
+      ImGui::SetNextItemWidth(165.0f * s);
+      ImGui::Combo("##t2py_fmt", &myTable2DPyOpts.defaultFormat, fmtItems, 4);
+      if (myTable2DPyOpts.defaultFormat == 0) {
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(74.0f * s);
+        ImGui::InputInt("DPI##t2py_dpi", &myTable2DPyOpts.dpi, 0, 0);
+        myTable2DPyOpts.dpi = std::clamp(myTable2DPyOpts.dpi, 72, 1200);
+      }
+
+      ImGui::TableNextRow();
+      ImGui::TableSetColumnIndex(0);
+      ImGui::AlignTextToFramePadding();
+      ImGui::TextUnformatted("Figure Size (in):");
+      ImGui::TableSetColumnIndex(1);
+      ImGui::SetNextItemWidth(76.0f * s);
+      ImGui::InputFloat("W##t2py_fw", &myTable2DPyOpts.figWidthIn, 0.0f, 0.0f, "%.1f");
+      ImGui::SameLine();
+      ImGui::SetNextItemWidth(76.0f * s);
+      ImGui::InputFloat("H##t2py_fh", &myTable2DPyOpts.figHeightIn, 0.0f, 0.0f, "%.1f");
+      ImGui::SameLine();
+      ImGui::SetNextItemWidth(68.0f * s);
+      ImGui::InputFloat("Font pt##t2py_pt", &myTable2DPyOpts.cellFontSizePt, 0.0f, 0.0f, "%.1f");
+      myTable2DPyOpts.figWidthIn = std::clamp(myTable2DPyOpts.figWidthIn, 2.5f, 30.0f);
+      myTable2DPyOpts.figHeightIn = std::clamp(myTable2DPyOpts.figHeightIn, 2.0f, 30.0f);
+      myTable2DPyOpts.cellFontSizePt = std::clamp(myTable2DPyOpts.cellFontSizePt, 3.0f, 24.0f);
+
+      ImGui::TableNextRow();
+      ImGui::TableSetColumnIndex(0);
+      ImGui::AlignTextToFramePadding();
+      ImGui::TextUnformatted("Custom Title:");
+      ImGui::TableSetColumnIndex(1);
+      ImGui::SetNextItemWidth(265.0f * s);
+      ImGui::InputTextWithHint("##t2py_title_txt", "Auto (Source - Product)",
+                               myTable2DPyTitleBuf, sizeof(myTable2DPyTitleBuf));
+      ImGui::EndTable();
+    }
+
+    ImGui::Spacing();
+    if (ImGui::BeginTable("##t2py_chk", 2, ImGuiTableFlags_None)) {
+      ImGui::TableNextRow();
+      ImGui::TableSetColumnIndex(0);
+      ImGui::Checkbox("Cell values##t2py_vals", &myTable2DPyOpts.includeValues);
+      ImGui::TableSetColumnIndex(1);
+      ImGui::Checkbox("Colorbar##t2py_cb", &myTable2DPyOpts.includeColorbar);
+
+      ImGui::TableNextRow();
+      ImGui::TableSetColumnIndex(0);
+      ImGui::Checkbox("Grid lines##t2py_grid", &myTable2DPyOpts.includeGrid);
+      ImGui::TableSetColumnIndex(1);
+      ImGui::Checkbox("Highlight tracked cell##t2py_trk", &myTable2DPyOpts.highlightTrackedCell);
+
+      ImGui::TableNextRow();
+      ImGui::TableSetColumnIndex(0);
+      ImGui::Checkbox("Title & metadata##t2py_title", &myTable2DPyOpts.includeMetadataTitle);
+      ImGui::EndTable();
+    }
+
+    if (t2Pane) {
+      const ProductLayer* tLayer = nullptr;
+      const LoadedProduct* tLoaded = const_cast<wg_App*>(this)->findPaneTableProduct(*t2Pane, &tLayer);
+      if (tLoaded && tLoaded->data.isValid()) {
+        size_t nRows = 0, nCols = 0;
+        productGridDimensions(tLoaded->data, nRows, nCols);
+        size_t r0 = 0, r1 = 0, c0 = 0, c1 = 0;
+        resolveTable2DWindow(t2Pane->table2D, nRows, nCols,
+                             myTable2DPyOpts.regionMode,
+                             myTable2DPyOpts.centerRows,
+                             myTable2DPyOpts.centerCols,
+                             r0, r1, c0, c1);
+        ImGui::TextDisabled("Window: %zu rows x %zu cols (max 200 x 200)", r1 - r0, c1 - c0);
+      }
+    }
+
+    if (!myTable2DPyError.empty()) {
+      ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.35f, 1.0f), "%s", myTable2DPyError.c_str());
+    }
+
+    ImGui::Spacing();
+    if (enterPressed || ImGui::Button("Export##t2py_ok", ImVec2(modalBtnW("Export"), 0.0f))) {
+      if (!t2Pane) {
+        myTable2DPyError = "Source display pane is no longer open.";
+      } else if (executeTable2DPythonExport(*t2Pane, myTable2DPyPathBuf, myTable2DPyError)) {
+        ImGui::CloseCurrentPopup();
+      }
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Cancel##t2py_cancel", ImVec2(modalBtnW("Cancel"), 0.0f))) {
       ImGui::CloseCurrentPopup();
     }
     ImGui::EndPopup();

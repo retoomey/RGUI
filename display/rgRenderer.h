@@ -134,6 +134,15 @@ struct IsoGPU
   uint64_t uploadedFloorGen = 0;
 };
 
+struct TimeHeightGPU
+{
+  sg_image img = {0};
+  sg_view texView = {0};
+  int texW = 0;
+  int texH = 0;
+  uint64_t uploadedGen = 0;
+};
+
 struct RenderIsoSurface
 {
   const IsoSlotGPU* gpu = nullptr;
@@ -243,6 +252,9 @@ public:
   void syncIsoBoxGPU(IsoGPU& gpu, const std::vector<float>& boxLineVerts, uint64_t boxGen);
   void syncIsoFloorGPU(IsoGPU& gpu, int w, int h, const std::vector<uint8_t>& rgba, uint64_t floorGen);
   void retireIsoGPU(IsoGPU& gpu);
+  void syncTimeHeightGPU(TimeHeightGPU& gpu, int w, int h,
+                         const std::vector<uint8_t>& rgba, uint64_t gen);
+  void retireTimeHeightGPU(TimeHeightGPU& gpu);
   void renderIsoChart(PaneFBO& fbo, const RenderIsoChartParams& params);
   void retireAllProducts();
   void flushRetiredResources();

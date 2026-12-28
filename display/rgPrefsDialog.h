@@ -92,7 +92,6 @@ private:
   bool myOpen = false;
   bool myFocusRequested = false;
   PageId mySelectedPage = PageId::ThemeInterface;
-  int mySelectedGroupIdx = 0;
   bool myShowSnapshotHelp = false;
   uint64_t myLastLayoutGen = 0;
   char myFilterBuf[64] = {};
