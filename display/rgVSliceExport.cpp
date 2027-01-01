@@ -122,6 +122,11 @@ ExtractedColorMapData extractExportColorMapBins(const RgColorMap* cm)
   std::vector<ExportColorBin> finiteBins;
   for (const auto& b : cm->bins) {
     if (b.u < -90000.0) continue;
+    if (b.l < -90000.0) {
+      res.hasUnder = true;
+      res.underR = b.r; res.underG = b.g; res.underB = b.b; res.underA = b.a;
+      continue;
+    }
     if (std::isfinite(b.l) && std::isfinite(b.u) && b.u > b.l) {
       ExportColorBin eb;
       eb.l = b.l;
@@ -735,22 +740,30 @@ bool generateIsoPythonScript(const LoadedVolume& vol,
     std::vector<uint8_t> floorBytes;
     floorBytes.reserve(static_cast<size_t>(fNx) * static_cast<size_t>(fNy) * 4);
     const float nanVal = std::numeric_limits<float>::quiet_NaN();
+    const IsoFloorMode floorMode = iso.effectiveFloorMode();
     for (int y = 0; y < fNy; ++y) {
       for (int x = 0; x < fNx; ++x) {
-        float maxVal = -1e9f;
+        float bestVal = -1e9f;
         bool found = false;
         for (int z = 0; z < iso.gridNz; ++z) {
           const size_t idx = (static_cast<size_t>(z) * static_cast<size_t>(iso.gridNy) + static_cast<size_t>(y)) *
                              static_cast<size_t>(iso.gridNx) + static_cast<size_t>(x);
           const float v = iso.scalars[idx];
           if (v > -1e8f) {
-            if (!found || v > maxVal) {
-              maxVal = v;
+            if (!found) {
+              bestVal = v;
               found = true;
+              if (floorMode == IsoFloorMode::Base) break;
+            } else if (floorMode == IsoFloorMode::Max) {
+              if (v > bestVal) bestVal = v;
+            } else if (floorMode == IsoFloorMode::Min) {
+              if (v < bestVal) bestVal = v;
+            } else if (floorMode == IsoFloorMode::MaxAbs) {
+              if (std::abs(v) > std::abs(bestVal)) bestVal = v;
             }
           }
         }
-        appendFloat32LE(floorBytes, found ? maxVal : nanVal);
+        appendFloat32LE(floorBytes, found ? bestVal : nanVal);
       }
     }
     floorB64 = encodeBase64(floorBytes, 100);
@@ -877,6 +890,7 @@ bool generateIsoPythonScript(const LoadedVolume& vol,
 
     py << "    {\n";
     py << "        \"iso_value\": " << slot.isoValue << ",\n";
+    py << "        \"below\": " << (slot.belowThreshold ? "True" : "False") << ",\n";
     py << "        \"opacity\": " << std::clamp(slot.opacity, 0.05f, 1.0f) << ",\n";
     py << "        \"rgb\": (" << slot.color[0] << ", " << slot.color[1] << ", " << slot.color[2] << "),\n";
     py << "        \"num_verts\": " << nVerts << ",\n";
@@ -1011,8 +1025,8 @@ def main():
     half_dir = light_dir + view_dir
     half_dir /= max(float(np.linalg.norm(half_dir)), 1e-6)
 
-    # Render opaque inner cores first, then translucent shells sorted high -> low
-    ordered = sorted(SHELLS, key=lambda sh: (0 if sh["opacity"] >= 0.98 else 1, -sh["iso_value"]))
+    # Render opaque inner cores first, then translucent shells sorted high opacity -> low
+    ordered = sorted(SHELLS, key=lambda sh: (0 if sh["opacity"] >= 0.98 else 1, -sh["opacity"], -abs(sh["iso_value"])))
     legend_handles = []
     for sh in ordered:
         verts_km = decode_b64_array(sh["verts_b64"], "<f4", (sh["num_verts"], 3)).copy()
@@ -1047,8 +1061,10 @@ def main():
         coll = Poly3DCollection(tris, facecolors=face_rgba, edgecolors="none", linewidths=0.0)
         ax.add_collection3d(coll)
 
-    for sh in sorted(SHELLS, key=lambda s: -s["iso_value"]):
-        lbl = f"{sh['iso_value']:.1f} {UNITS} ({int(round(sh['opacity'] * 100))}%)" if UNITS else f"{sh['iso_value']:.1f} ({int(round(sh['opacity'] * 100))}%)"
+    any_below = any(sh.get("below", False) for sh in SHELLS)
+    for sh in sorted(SHELLS, key=lambda s: (-s["opacity"], -abs(s["iso_value"]))):
+        pfx = "<= " if sh.get("below", False) else (">= " if any_below else "")
+        lbl = f"{pfx}{sh['iso_value']:.1f} {UNITS} ({int(round(sh['opacity'] * 100))}%)" if UNITS else f"{pfx}{sh['iso_value']:.1f} ({int(round(sh['opacity'] * 100))}%)"
         legend_handles.append(Patch(facecolor=sh["rgb"], edgecolor=fg_color, alpha=max(0.35, sh["opacity"]), label=lbl))
 
     ax.set_xlim(0.0, w_disp)

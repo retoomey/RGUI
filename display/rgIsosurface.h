@@ -21,6 +21,23 @@ enum class IsoResPreset : int
   Ultra = 3
 };
 
+enum class IsoFloorMode : int
+{
+  Auto = 0,
+  Max = 1,
+  Min = 2,
+  MaxAbs = 3,
+  Base = 4
+};
+
+enum class IsoAutoPolarity : int
+{
+  Auto = 0,
+  Positive = 1,
+  Negative = 2,
+  Bipolar = 3
+};
+
 enum class IsoBoxHandle : int
 {
   None = -1,
@@ -51,6 +68,8 @@ struct IsoChartCameraFrame
 struct IsoSurfaceSlot
 {
   bool enabled = false;
+  bool belowThreshold = false; // false: v >= isoValue, true: v <= isoValue
+  bool polarityLocked = false; // true after manual >=/<= toggle; prevents auto-flip across 0
   float isoValue = 35.0f;
   float opacity = 0.50f;
   bool lockColor = false;
@@ -95,6 +114,8 @@ struct IsoBoxState
   bool chartLightTheme = false;
   bool chartShowFloorMap = true;
   bool chartShowGrid = true;
+  IsoFloorMode floorMode = IsoFloorMode::Auto;
+  bool isDivergingProduct = false;
 
   // Floor composite RGBA texture (column-max projection of scalars[])
   int floorW = 0;
@@ -160,10 +181,14 @@ struct IsoBoxState
   void markAllProjectDirty();
   void markAllChartProjectDirty();
   void markAllExtractDirty();
+  static bool isZeroCenteredDiverging(const LoadedVolume& vol, float rMin, float rMax);
+  IsoFloorMode effectiveFloorMode() const;
+  static const char* floorModeLabel(IsoFloorMode mode);
   void syncColorMapAndDefaults(const LoadedVolume& vol);
   void syncUnlockedSlotColors(const LoadedVolume& vol);
-  void applyAutoShellPreset(const LoadedVolume& vol);
+  void applyAutoShellPreset(const LoadedVolume& vol, IsoAutoPolarity polarity = IsoAutoPolarity::Auto);
   void setSlotIsoValue(int slotIdx, float newVal, const LoadedVolume* vol);
+  void toggleSlotPolarity(int slotIdx);
   void sampleScalarGrid(const LoadedVolume& vol, bool coarseDrag);
   void extractSlotMesh(int slotIdx);
   void projectSlotMesh(int slotIdx, bool flatMode, int heightScale);

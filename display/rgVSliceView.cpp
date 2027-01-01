@@ -1137,15 +1137,45 @@ void wg_App::drawLeftSubViewColumn(DisplayPane& pane,
         presetBtn("N", 180.0f, 8.0f, 2.9f);
         presetBtn("E", 90.0f, 8.0f, 2.9f);
         toggleChip("Floor", iso.chartShowFloorMap);
+        if (ImGui::IsItemHovered()) {
+          if (iso.floorMode == IsoFloorMode::Auto) {
+            ImGui::SetTooltip("Floor Map (Auto: %s) — right-click to change projection",
+                              IsoBoxState::floorModeLabel(iso.effectiveFloorMode()));
+          } else {
+            ImGui::SetTooltip("Floor Map (%s) — right-click to change projection",
+                              IsoBoxState::floorModeLabel(iso.floorMode));
+          }
+        }
+        if (ImGui::BeginPopupContextItem("##iso_chart_floor_ctx", ImGuiPopupFlags_MouseButtonRight)) {
+          auto floorItem = [&](const char* lbl, IsoFloorMode mode) {
+            if (ImGui::Selectable(lbl, iso.floorMode == mode)) {
+              iso.floorMode = mode;
+              iso.floorDirty = true;
+            }
+          };
+          floorItem(iso.isDivergingProduct ? "Auto (Max |v|)" : "Auto (Max)", IsoFloorMode::Auto);
+          floorItem("Max (Composite)", IsoFloorMode::Max);
+          floorItem("Min (Negative)", IsoFloorMode::Min);
+          floorItem("Max |v| (Signed)", IsoFloorMode::MaxAbs);
+          floorItem("Base (Lowest)", IsoFloorMode::Base);
+          ImGui::EndPopup();
+        }
         toggleChip("Grid", iso.chartShowGrid);
         toggleChip("Light", iso.chartLightTheme);
         ImGui::BeginDisabled(ps.volume == nullptr);
         if (ImGui::SmallButton("Shell") && ps.volume) {
           iso.applyAutoShellPreset(*ps.volume);
         }
+        if (ps.volume && ImGui::BeginPopupContextItem("##iso_chart_shell_ctx", ImGuiPopupFlags_MouseButtonRight)) {
+          if (ImGui::Selectable("Auto (Smart)")) iso.applyAutoShellPreset(*ps.volume, IsoAutoPolarity::Auto);
+          if (ImGui::Selectable("Positive (+)")) iso.applyAutoShellPreset(*ps.volume, IsoAutoPolarity::Positive);
+          if (ImGui::Selectable("Negative (-)")) iso.applyAutoShellPreset(*ps.volume, IsoAutoPolarity::Negative);
+          if (ImGui::Selectable("Bipolar (+/-)")) iso.applyAutoShellPreset(*ps.volume, IsoAutoPolarity::Bipolar);
+          ImGui::EndPopup();
+        }
         ImGui::EndDisabled();
         if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
-          ImGui::SetTooltip("Auto-configure 3 nested shells from color key");
+          ImGui::SetTooltip("Auto-configure 3 nested shells (right-click for polarity override)");
         }
         ImGui::SameLine();
         if (ImGui::SmallButton("Export...")) {
@@ -1207,6 +1237,20 @@ void wg_App::drawLeftSubViewColumn(DisplayPane& pane,
           }
           if (ImGui::MenuItem("Auto Shell", nullptr, false, ps.volume != nullptr) && ps.volume) {
             iso.applyAutoShellPreset(*ps.volume);
+          }
+          if (ImGui::BeginMenu("Floor Mode")) {
+            auto floorMenuItem = [&](const char* lbl, IsoFloorMode mode) {
+              if (ImGui::MenuItem(lbl, nullptr, iso.floorMode == mode)) {
+                iso.floorMode = mode;
+                iso.floorDirty = true;
+              }
+            };
+            floorMenuItem(iso.isDivergingProduct ? "Auto (Max |v|)" : "Auto (Max)", IsoFloorMode::Auto);
+            floorMenuItem("Max (Composite)", IsoFloorMode::Max);
+            floorMenuItem("Min (Negative)", IsoFloorMode::Min);
+            floorMenuItem("Max |v| (Signed)", IsoFloorMode::MaxAbs);
+            floorMenuItem("Base (Lowest)", IsoFloorMode::Base);
+            ImGui::EndMenu();
           }
           if (ImGui::MenuItem("Full-Pane Chart", nullptr, &iso.fullPaneMode)) {
           }
@@ -1350,9 +1394,23 @@ void wg_App::drawLeftSubViewColumn(DisplayPane& pane,
         {
           const std::string units = (ps.volume && !ps.volume->units.empty()) ? ps.volume->units : "";
           std::vector<int> activeSlots;
+          bool anyBelow = false;
           for (int s = kMaxIsoSurfaces - 1; s >= 0; --s) {
-            if (iso.slots[s].enabled) activeSlots.push_back(s);
+            if (iso.slots[s].enabled) {
+              activeSlots.push_back(s);
+              if (iso.slots[s].belowThreshold) anyBelow = true;
+            }
           }
+          auto formatSlotLabel = [&](int s, char* buf, size_t bufSz) {
+            const char* pfx = iso.slots[s].belowThreshold ? "<= " : (anyBelow ? ">= " : "");
+            if (!units.empty()) {
+              std::snprintf(buf, bufSz, "%s%.1f %s (%.0f%%)",
+                            pfx, iso.slots[s].isoValue, units.c_str(), iso.slots[s].opacity * 100.0f);
+            } else {
+              std::snprintf(buf, bufSz, "%s%.1f (%.0f%%)",
+                            pfx, iso.slots[s].isoValue, iso.slots[s].opacity * 100.0f);
+            }
+          };
           const float legendLineH = ImGui::GetTextLineHeight() + 3.0f;
           const float pad = 6.0f;
           const float swatch = 10.0f;
@@ -1362,13 +1420,7 @@ void wg_App::drawLeftSubViewColumn(DisplayPane& pane,
           maxRowW = std::max(maxRowW, ImGui::CalcTextSize(hdr).x);
           for (int s : activeSlots) {
             char lbl[64];
-            if (!units.empty()) {
-              std::snprintf(lbl, sizeof(lbl), "%.1f %s (%.0f%%)",
-                            iso.slots[s].isoValue, units.c_str(), iso.slots[s].opacity * 100.0f);
-            } else {
-              std::snprintf(lbl, sizeof(lbl), "%.1f (%.0f%%)",
-                            iso.slots[s].isoValue, iso.slots[s].opacity * 100.0f);
-            }
+            formatSlotLabel(s, lbl, sizeof(lbl));
             maxRowW = std::max(maxRowW, swatch + 5.0f + ImGui::CalcTextSize(lbl).x);
           }
           const float pillW = maxRowW + pad * 2.0f;
@@ -1391,13 +1443,7 @@ void wg_App::drawLeftSubViewColumn(DisplayPane& pane,
             dl->AddRect(ImVec2(p0.x + pad, ry + 2.0f),
                         ImVec2(p0.x + pad + swatch, ry + 2.0f + swatch), pillBd, 2.0f);
             char lbl[64];
-            if (!units.empty()) {
-              std::snprintf(lbl, sizeof(lbl), "%.1f %s (%.0f%%)",
-                            iso.slots[s].isoValue, units.c_str(), iso.slots[s].opacity * 100.0f);
-            } else {
-              std::snprintf(lbl, sizeof(lbl), "%.1f (%.0f%%)",
-                            iso.slots[s].isoValue, iso.slots[s].opacity * 100.0f);
-            }
+            formatSlotLabel(s, lbl, sizeof(lbl));
             dl->AddText(ImVec2(p0.x + pad + swatch + 5.0f, ry), textCol, lbl);
           }
         }

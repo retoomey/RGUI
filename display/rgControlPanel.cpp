@@ -1837,6 +1837,29 @@ void wg_App::drawFeaturesToolsSubTab(DisplayPane& pane)
       if (ImGui::Checkbox("Floor Map##vw_iso_floor", &iso.chartShowFloorMap) && iso.chartShowFloorMap) {
         iso.floorDirty = true;
       }
+      if (ImGui::IsItemHovered()) {
+        if (iso.floorMode == IsoFloorMode::Auto) {
+          ImGui::SetTooltip("Floor Map (Auto: %s) — right-click to change projection.",
+                            IsoBoxState::floorModeLabel(iso.effectiveFloorMode()));
+        } else {
+          ImGui::SetTooltip("Floor Map (%s) — right-click to change projection.",
+                            IsoBoxState::floorModeLabel(iso.floorMode));
+        }
+      }
+      if (ImGui::BeginPopupContextItem("##vw_iso_floor_ctx", ImGuiPopupFlags_MouseButtonRight)) {
+        auto floorItem = [&](const char* lbl, IsoFloorMode mode) {
+          if (ImGui::Selectable(lbl, iso.floorMode == mode)) {
+            iso.floorMode = mode;
+            iso.floorDirty = true;
+          }
+        };
+        floorItem(iso.isDivergingProduct ? "Auto (Max |v|)" : "Auto (Max)", IsoFloorMode::Auto);
+        floorItem("Max (Composite)", IsoFloorMode::Max);
+        floorItem("Min (Negative)", IsoFloorMode::Min);
+        floorItem("Max |v| (Signed)", IsoFloorMode::MaxAbs);
+        floorItem("Base (Lowest)", IsoFloorMode::Base);
+        ImGui::EndPopup();
+      }
       sameLineIfFits(chkW("Light BG"));
       ImGui::Checkbox("Light BG##vw_iso_light", &iso.chartLightTheme);
 
@@ -1870,9 +1893,16 @@ void wg_App::drawFeaturesToolsSubTab(DisplayPane& pane)
       if (ImGui::Button("Auto Shell##vw_iso_autoshell") && pane.slice.volume) {
         iso.applyAutoShellPreset(*pane.slice.volume);
       }
+      if (pane.slice.volume && ImGui::BeginPopupContextItem("##vw_iso_autoshell_ctx", ImGuiPopupFlags_MouseButtonRight)) {
+        if (ImGui::Selectable("Auto (Smart)")) iso.applyAutoShellPreset(*pane.slice.volume, IsoAutoPolarity::Auto);
+        if (ImGui::Selectable("Positive (+)")) iso.applyAutoShellPreset(*pane.slice.volume, IsoAutoPolarity::Positive);
+        if (ImGui::Selectable("Negative (-)")) iso.applyAutoShellPreset(*pane.slice.volume, IsoAutoPolarity::Negative);
+        if (ImGui::Selectable("Bipolar (+/-)")) iso.applyAutoShellPreset(*pane.slice.volume, IsoAutoPolarity::Bipolar);
+        ImGui::EndPopup();
+      }
       ImGui::EndDisabled();
       if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
-        ImGui::SetTooltip("Automatically configure 3 nested shells (18%% / 45%% / 100%%) from the product color key and current box data.");
+        ImGui::SetTooltip("Configure 3 nested shells from the product color key and current box data. Right-click for polarity override.");
       }
       sameLineIfFits(btnW("Export..."));
       if (ImGui::Button("Export...##vw_iso_export")) {
@@ -1980,12 +2010,14 @@ void wg_App::drawFeaturesToolsSubTab(DisplayPane& pane)
         ? pane.slice.volume->units
         : "";
       size_t totalTris = 0;
-      if (ImGui::BeginTable("##iso_slots_tbl", 5,
+      if (ImGui::BeginTable("##iso_slots_tbl", 6,
                             ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_SizingStretchProp)) {
         const float onW = ImGui::GetFrameHeight() + st.CellPadding.x * 2.0f + 2.0f;
+        const float opW = ImGui::CalcTextSize("<=").x + st.FramePadding.x * 2.0f + st.CellPadding.x * 2.0f + 4.0f;
         const float colW = ImGui::GetFrameHeight() + st.CellPadding.x * 2.0f + 4.0f;
         const float lockW = ImGui::GetFrameHeight() + st.CellPadding.x * 2.0f + 2.0f;
         ImGui::TableSetupColumn("On", ImGuiTableColumnFlags_WidthFixed, onW);
+        ImGui::TableSetupColumn("Op", ImGuiTableColumnFlags_WidthFixed, opW);
         ImGui::TableSetupColumn("Threshold", ImGuiTableColumnFlags_WidthStretch, 1.3f);
         ImGui::TableSetupColumn("Col", ImGuiTableColumnFlags_WidthFixed, colW);
         ImGui::TableSetupColumn("Lk", ImGuiTableColumnFlags_WidthFixed, lockW);
@@ -2004,6 +2036,24 @@ void wg_App::drawFeaturesToolsSubTab(DisplayPane& pane)
           }
 
           ImGui::TableSetColumnIndex(1);
+          const bool isBelow = slot.belowThreshold;
+          if (isBelow) {
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18f, 0.42f, 0.68f, 1.0f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.24f, 0.52f, 0.80f, 1.0f));
+          }
+          if (ImGui::Button(isBelow ? "<=##iso_pol" : ">=##iso_pol", ImVec2(-FLT_MIN, 0.0f))) {
+            iso.toggleSlotPolarity(s);
+          }
+          if (isBelow) {
+            ImGui::PopStyleColor(2);
+          }
+          if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip(isBelow
+                                ? "Shell values <= threshold (click to switch to >=)."
+                                : "Shell values >= threshold (click to switch to <=).");
+          }
+
+          ImGui::TableSetColumnIndex(2);
           ImGui::SetNextItemWidth(-FLT_MIN);
           std::string valFmt = units.empty() ? "%.1f" : ("%.1f " + units);
           float newVal = slot.isoValue;
@@ -2014,12 +2064,12 @@ void wg_App::drawFeaturesToolsSubTab(DisplayPane& pane)
             ImGui::SetTooltip("Isosurface threshold (Ctrl+click to type exact value).");
           }
 
-          ImGui::TableSetColumnIndex(2);
+          ImGui::TableSetColumnIndex(3);
           if (ImGui::ColorEdit3("##iso_col", slot.color, ImGuiColorEditFlags_NoInputs)) {
             slot.lockColor = true;
           }
 
-          ImGui::TableSetColumnIndex(3);
+          ImGui::TableSetColumnIndex(4);
           if (ImGui::Checkbox("##iso_lk", &slot.lockColor)) {
             if (!slot.lockColor && pane.slice.volume) {
               iso.syncUnlockedSlotColors(*pane.slice.volume);
@@ -2029,7 +2079,7 @@ void wg_App::drawFeaturesToolsSubTab(DisplayPane& pane)
             ImGui::SetTooltip("Lock custom color (unchecked follows the product colormap).");
           }
 
-          ImGui::TableSetColumnIndex(4);
+          ImGui::TableSetColumnIndex(5);
           ImGui::SetNextItemWidth(-FLT_MIN);
           float opPct = std::clamp(slot.opacity, 0.05f, 1.0f) * 100.0f;
           if (ImGui::SliderFloat("##iso_op", &opPct, 5.0f, 100.0f, "%.0f%%")) {

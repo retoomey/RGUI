@@ -2887,7 +2887,8 @@ void wg_Renderer::renderPane(PaneFBO& fbo, const RenderPaneParams& params)
     }
     std::sort(transIsos.begin(), transIsos.end(),
               [](const RenderIsoSurface* a, const RenderIsoSurface* b) {
-                return a->isoValue > b->isoValue;
+                if (std::abs(a->color[3] - b->color[3]) > 1e-3f) return a->color[3] > b->color[3];
+                return std::abs(a->isoValue) > std::abs(b->isoValue);
               });
     for (const RenderIsoSurface* iso : transIsos) {
       drawIsoSurfacePass(*iso, myIsoTransBackPip, 0.35f, 0.12f);
@@ -3149,7 +3150,8 @@ void wg_Renderer::renderIsoChart(PaneFBO& fbo, const RenderIsoChartParams& param
   }
   std::sort(trans.begin(), trans.end(),
             [](const RenderIsoSurface* a, const RenderIsoSurface* b) {
-              return a->isoValue > b->isoValue;
+              if (std::abs(a->color[3] - b->color[3]) > 1e-3f) return a->color[3] > b->color[3];
+              return std::abs(a->isoValue) > std::abs(b->isoValue);
             });
   for (const RenderIsoSurface* iso : trans) {
     drawSurface(*iso, myIsoTransBackPip, 0.35f, 0.12f);

@@ -529,6 +529,68 @@ void IsoBoxState::syncUnlockedSlotColors(const LoadedVolume& vol)
   }
 }
 
+bool IsoBoxState::isZeroCenteredDiverging(const LoadedVolume& vol, float rMin, float rMax)
+{
+  if (!vol.colorMap) return false;
+  if (!(rMin < 0.0f && rMax > 0.0f)) return false;
+
+  const float absMin = std::abs(rMin);
+  const float absMax = std::abs(rMax);
+  if (std::min(absMin, absMax) < 0.70f * std::max(absMin, absMax)) {
+    return false;
+  }
+
+  // Require neutral or transparent pivot at zero
+  const RgColor zc = vol.colorMap->getColor(0.0);
+  if (zc.a > 0) {
+    const int zMx = std::max({ static_cast<int>(zc.r), static_cast<int>(zc.g), static_cast<int>(zc.b) });
+    const int zMn = std::min({ static_cast<int>(zc.r), static_cast<int>(zc.g), static_cast<int>(zc.b) });
+    if ((zMx - zMn) >= 40) return false;
+  }
+
+  // Require vivid colors on both negative and positive sides of zero
+  bool hasVividNeg = false;
+  bool hasVividPos = false;
+  for (const auto& b : vol.colorMap->bins) {
+    if (b.u < -90000.0 || b.l < -90000.0) continue;
+    if (!std::isfinite(b.l) || !std::isfinite(b.u) || b.u <= b.l) continue;
+    if (b.a == 0 && (!b.isLinear || b.a2 == 0)) continue;
+
+    const int mx1 = std::max({ static_cast<int>(b.r), static_cast<int>(b.g), static_cast<int>(b.b) });
+    const int mn1 = std::min({ static_cast<int>(b.r), static_cast<int>(b.g), static_cast<int>(b.b) });
+    float chroma = static_cast<float>(mx1 - mn1);
+    if (b.isLinear) {
+      const int mx2 = std::max({ static_cast<int>(b.r2), static_cast<int>(b.g2), static_cast<int>(b.b2) });
+      const int mn2 = std::min({ static_cast<int>(b.r2), static_cast<int>(b.g2), static_cast<int>(b.b2) });
+      chroma = 0.5f * (chroma + static_cast<float>(mx2 - mn2));
+    }
+    if (chroma < 40.0f) continue;
+
+    if (b.u <= 1e-4) hasVividNeg = true;
+    if (b.l >= -1e-4) hasVividPos = true;
+    if (hasVividNeg && hasVividPos) return true;
+  }
+  return false;
+}
+
+IsoFloorMode IsoBoxState::effectiveFloorMode() const
+{
+  if (floorMode != IsoFloorMode::Auto) return floorMode;
+  return isDivergingProduct ? IsoFloorMode::MaxAbs : IsoFloorMode::Max;
+}
+
+const char* IsoBoxState::floorModeLabel(IsoFloorMode mode)
+{
+  switch (mode) {
+    case IsoFloorMode::Auto:   return "Auto";
+    case IsoFloorMode::Max:    return "Max";
+    case IsoFloorMode::Min:    return "Min";
+    case IsoFloorMode::MaxAbs: return "Max |v|";
+    case IsoFloorMode::Base:   return "Base";
+  }
+  return "Auto";
+}
+
 void IsoBoxState::syncColorMapAndDefaults(const LoadedVolume& vol)
 {
   if (vol.colorMapName == lastColorMapName) return;
@@ -539,8 +601,15 @@ void IsoBoxState::syncColorMapAndDefaults(const LoadedVolume& vol)
   if (vol.colorMap) {
     for (const auto& b : vol.colorMap->bins) {
       if (b.u < -90000.0) continue;
-      if (!std::isfinite(b.l) || !std::isfinite(b.u) || b.u <= b.l) continue;
       if (b.a == 0 && (!b.isLinear || b.a2 == 0)) continue;
+      if (b.l < -90000.0) {
+        if (std::isfinite(b.u)) {
+          vmin = std::min(vmin, static_cast<float>(b.u));
+          vmax = std::max(vmax, static_cast<float>(b.u));
+        }
+        continue;
+      }
+      if (!std::isfinite(b.l) || !std::isfinite(b.u) || b.u <= b.l) continue;
       vmin = std::min(vmin, static_cast<float>(b.l));
       vmax = std::max(vmax, static_cast<float>(b.u));
     }
@@ -554,11 +623,16 @@ void IsoBoxState::syncColorMapAndDefaults(const LoadedVolume& vol)
     rangeMax = 75.0f;
   }
 
+  isDivergingProduct = isZeroCenteredDiverging(vol, rangeMin, rangeMax);
+  for (auto& s : slots) {
+    s.polarityLocked = false;
+  }
   autoShellPending = true;
+  floorDirty = true;
   syncUnlockedSlotColors(vol);
 }
 
-void IsoBoxState::applyAutoShellPreset(const LoadedVolume& vol)
+void IsoBoxState::applyAutoShellPreset(const LoadedVolume& vol, IsoAutoPolarity polarity)
 {
   struct BinInfo
   {
@@ -569,7 +643,7 @@ void IsoBoxState::applyAutoShellPreset(const LoadedVolume& vol)
   std::vector<BinInfo> visBins;
   if (vol.colorMap) {
     for (const auto& b : vol.colorMap->bins) {
-      if (b.u < -90000.0) continue;
+      if (b.u < -90000.0 || b.l < -90000.0) continue;
       if (!std::isfinite(b.l) || !std::isfinite(b.u) || b.u <= b.l) continue;
       if (b.a == 0 && (!b.isLinear || b.a2 == 0)) continue;
 
@@ -585,90 +659,204 @@ void IsoBoxState::applyAutoShellPreset(const LoadedVolume& vol)
     }
   }
 
-  float activeMin = rangeMin;
-  float activeMax = rangeMax;
-  if (!visBins.empty()) {
-    size_t firstVivid = 0;
-    while (firstVivid < visBins.size() && visBins[firstVivid].chroma < 35.0f) {
-      ++firstVivid;
+  auto buildUniqueSnaps = [&](float lo, float hi) -> std::vector<float> {
+    std::vector<float> snaps;
+    for (const auto& bi : visBins) {
+      if (bi.l >= lo - 1e-4f && bi.l <= hi + 1e-4f) snaps.push_back(bi.l);
+      if (bi.u >= lo - 1e-4f && bi.u <= hi + 1e-4f) snaps.push_back(bi.u);
     }
-    size_t lastVivid = visBins.size();
-    while (lastVivid > firstVivid && visBins[lastVivid - 1].chroma < 35.0f) {
-      --lastVivid;
-    }
-    if (firstVivid < lastVivid) {
-      activeMin = visBins[firstVivid].l;
-      activeMax = visBins[lastVivid - 1].u;
-    }
-  }
+    std::sort(snaps.begin(), snaps.end());
+    snaps.erase(std::unique(snaps.begin(), snaps.end(), [](float a, float b) {
+      return std::abs(a - b) < 1e-3f;
+    }), snaps.end());
+    return snaps;
+  };
 
-  // For roughly symmetric diverging colormaps (e.g. velocity), shell the positive side
-  if (rangeMin < 0.0f && rangeMax > 0.0f) {
-    const float absMin = std::abs(rangeMin);
-    const float absMax = std::abs(rangeMax);
-    if (std::min(absMin, absMax) > 0.5f * std::max(absMin, absMax)) {
-      activeMin = std::max(activeMin, 0.0f);
-    }
-  }
-
-  // Collect clean candidate snap points from color key bin boundaries
-  std::vector<float> snaps;
-  for (const auto& bi : visBins) {
-    if (bi.l >= activeMin - 1e-4f && bi.l <= activeMax + 1e-4f) snaps.push_back(bi.l);
-    if (bi.u >= activeMin - 1e-4f && bi.u <= activeMax + 1e-4f) snaps.push_back(bi.u);
-  }
-  std::sort(snaps.begin(), snaps.end());
-  snaps.erase(std::unique(snaps.begin(), snaps.end(), [](float a, float b) {
-    return std::abs(a - b) < 1e-3f;
-  }), snaps.end());
-
-  float effMin = activeMin;
-  float effMax = activeMax;
-  if (fieldValid && fieldMax > activeMin + 1e-3f) {
-    effMax = std::min(activeMax, fieldMax);
-  } else if (fieldValid && fieldMax > fieldMin + 1e-3f) {
-    effMin = fieldMin;
-    effMax = fieldMax;
-  }
-  if (effMax <= effMin + 1e-3f) {
-    effMin = rangeMin;
-    effMax = rangeMax;
-  }
-
-  const float span = std::max(effMax - effMin, 1e-3f);
-  const float minGap = std::max(0.05f * span, 1e-3f);
-  const float snapTol = 0.12f * span;
-
-  auto pickTarget = [&](float frac, float lowerBound) -> float {
-    const float raw = effMin + frac * span;
+  auto snapVal = [](float raw, float lo, float hi, const std::vector<float>& snaps, float tol) -> float {
     float best = raw;
-    float bestDist = snapTol;
+    float bestDist = tol;
     for (float s : snaps) {
-      if (s <= lowerBound) continue;
-      if (s > effMax + 1e-4f) continue;
+      if (s < lo - 1e-4f || s > hi + 1e-4f) continue;
       const float d = std::abs(s - raw);
       if (d < bestDist) {
         bestDist = d;
         best = s;
       }
     }
-    return std::clamp(best, std::min(lowerBound + minGap, rangeMax), rangeMax);
+    return std::clamp(best, lo, hi);
   };
 
-  float v0 = pickTarget(0.32f, effMin - minGap);
-  float v1 = pickTarget(0.58f, v0 + minGap * 0.5f);
-  float v2 = pickTarget(0.82f, v1 + minGap * 0.5f);
+  // Sequential products with Auto polarity preserve the exact classic algorithm (e.g. 33 / 43 / 53 dBZ)
+  if (!isDivergingProduct && polarity == IsoAutoPolarity::Auto) {
+    float activeMin = rangeMin;
+    float activeMax = rangeMax;
+    if (!visBins.empty()) {
+      size_t firstVivid = 0;
+      while (firstVivid < visBins.size() && visBins[firstVivid].chroma < 35.0f) {
+        ++firstVivid;
+      }
+      size_t lastVivid = visBins.size();
+      while (lastVivid > firstVivid && visBins[lastVivid - 1].chroma < 35.0f) {
+        --lastVivid;
+      }
+      if (firstVivid < lastVivid) {
+        activeMin = visBins[firstVivid].l;
+        activeMax = visBins[lastVivid - 1].u;
+      }
+    }
 
-  // Enforce strict ascending separation even on very narrow ranges
-  v0 = std::clamp(v0, rangeMin, rangeMax);
-  if (v1 <= v0 + minGap * 0.5f) v1 = std::min(rangeMax, v0 + minGap);
-  if (v2 <= v1 + minGap * 0.5f) v2 = std::min(rangeMax, v1 + minGap);
+    const std::vector<float> snaps = buildUniqueSnaps(activeMin, activeMax);
+    float effMin = activeMin;
+    float effMax = activeMax;
+    if (fieldValid && fieldMax > activeMin + 1e-3f) {
+      effMax = std::min(activeMax, fieldMax);
+    } else if (fieldValid && fieldMax > fieldMin + 1e-3f) {
+      effMin = fieldMin;
+      effMax = fieldMax;
+    }
+    if (effMax <= effMin + 1e-3f) {
+      effMin = rangeMin;
+      effMax = rangeMax;
+    }
 
-  const float vals[kMaxIsoSurfaces] = { v0, v1, v2 };
-  const float ops[kMaxIsoSurfaces] = { 0.18f, 0.45f, 1.00f };
+    const float span = std::max(effMax - effMin, 1e-3f);
+    const float minGap = std::max(0.05f * span, 1e-3f);
+    const float snapTol = 0.12f * span;
+
+    auto pickTarget = [&](float frac, float lowerBound) -> float {
+      const float raw = effMin + frac * span;
+      float best = raw;
+      float bestDist = snapTol;
+      for (float s : snaps) {
+        if (s <= lowerBound) continue;
+        if (s > effMax + 1e-4f) continue;
+        const float d = std::abs(s - raw);
+        if (d < bestDist) {
+          bestDist = d;
+          best = s;
+        }
+      }
+      return std::clamp(best, std::min(lowerBound + minGap, rangeMax), rangeMax);
+    };
+
+    float v0 = pickTarget(0.32f, effMin - minGap);
+    float v1 = pickTarget(0.58f, v0 + minGap * 0.5f);
+    float v2 = pickTarget(0.82f, v1 + minGap * 0.5f);
+
+    v0 = std::clamp(v0, rangeMin, rangeMax);
+    if (v1 <= v0 + minGap * 0.5f) v1 = std::min(rangeMax, v0 + minGap);
+    if (v2 <= v1 + minGap * 0.5f) v2 = std::min(rangeMax, v1 + minGap);
+
+    const float vals[kMaxIsoSurfaces] = { v0, v1, v2 };
+    const float ops[kMaxIsoSurfaces] = { 0.18f, 0.45f, 1.00f };
+    for (int i = 0; i < kMaxIsoSurfaces; ++i) {
+      slots[i].enabled = true;
+      slots[i].belowThreshold = false;
+      slots[i].polarityLocked = false;
+      slots[i].isoValue = vals[i];
+      slots[i].opacity = ops[i];
+      slots[i].lockColor = false;
+    }
+
+    autoShellPending = false;
+    syncUnlockedSlotColors(vol);
+    markAllExtractDirty();
+    return;
+  }
+
+  // Zero-centered diverging product or explicit polarity override
+  float activeNegMin = std::min(rangeMin, 0.0f);
+  float activePosMax = std::max(rangeMax, 0.0f);
+  for (const auto& bi : visBins) {
+    if (bi.chroma < 35.0f) continue;
+    activeNegMin = std::min(activeNegMin, bi.l);
+    activePosMax = std::max(activePosMax, bi.u);
+  }
+  if (activeNegMin >= -1e-4f) activeNegMin = std::min(rangeMin, -1.0f);
+  if (activePosMax <= 1e-4f) activePosMax = std::max(rangeMax, 1.0f);
+
+  const float posPeak = fieldValid ? std::max(0.0f, fieldMax) : activePosMax;
+  const float negPeak = fieldValid ? std::max(0.0f, -fieldMin) : -activeNegMin;
+
+  IsoAutoPolarity resolved = polarity;
+  if (resolved == IsoAutoPolarity::Auto) {
+    if (fieldValid && posPeak > 1e-3f && negPeak > 1e-3f &&
+        std::min(posPeak, negPeak) >= 0.45f * std::max(posPeak, negPeak)) {
+      resolved = IsoAutoPolarity::Bipolar;
+    } else if (fieldValid && negPeak > posPeak) {
+      resolved = IsoAutoPolarity::Negative;
+    } else {
+      resolved = IsoAutoPolarity::Positive;
+    }
+  }
+
+  const float effPosMax = (fieldValid && posPeak > 1e-3f) ? std::min(activePosMax, posPeak) : activePosMax;
+  const float effNegMin = (fieldValid && negPeak > 1e-3f) ? std::max(activeNegMin, -negPeak) : activeNegMin;
+  const std::vector<float> posSnaps = buildUniqueSnaps(0.0f, activePosMax);
+  const std::vector<float> negSnaps = buildUniqueSnaps(activeNegMin, 0.0f);
+
+  float vals[kMaxIsoSurfaces] = { 0.0f, 0.0f, 0.0f };
+  bool belowFlags[kMaxIsoSurfaces] = { false, false, false };
+  float ops[kMaxIsoSurfaces] = { 0.18f, 0.45f, 1.00f };
+
+  if (resolved == IsoAutoPolarity::Positive) {
+    const float span = std::max(effPosMax, 1e-3f);
+    const float minGap = std::max(0.05f * span, 1e-3f);
+    const float tol = 0.12f * span;
+    float v0 = snapVal(0.32f * span, minGap * 0.5f, effPosMax, posSnaps, tol);
+    float v1 = snapVal(0.58f * span, std::min(v0 + minGap, effPosMax), effPosMax, posSnaps, tol);
+    float v2 = snapVal(0.82f * span, std::min(v1 + minGap, effPosMax), effPosMax, posSnaps, tol);
+    if (v1 <= v0 + minGap * 0.5f) v1 = std::min(rangeMax, v0 + minGap);
+    if (v2 <= v1 + minGap * 0.5f) v2 = std::min(rangeMax, v1 + minGap);
+    vals[0] = v0; vals[1] = v1; vals[2] = v2;
+    belowFlags[0] = belowFlags[1] = belowFlags[2] = false;
+  } else if (resolved == IsoAutoPolarity::Negative) {
+    const float span = std::max(-effNegMin, 1e-3f);
+    const float minGap = std::max(0.05f * span, 1e-3f);
+    const float tol = 0.12f * span;
+    float v0 = snapVal(-0.32f * span, effNegMin, -minGap * 0.5f, negSnaps, tol);
+    float v1 = snapVal(-0.58f * span, effNegMin, std::max(v0 - minGap, effNegMin), negSnaps, tol);
+    float v2 = snapVal(-0.82f * span, effNegMin, std::max(v1 - minGap, effNegMin), negSnaps, tol);
+    if (v1 >= v0 - minGap * 0.5f) v1 = std::max(rangeMin, v0 - minGap);
+    if (v2 >= v1 - minGap * 0.5f) v2 = std::max(rangeMin, v1 - minGap);
+    vals[0] = v0; vals[1] = v1; vals[2] = v2;
+    belowFlags[0] = belowFlags[1] = belowFlags[2] = true;
+  } else {
+    // Bipolar / couplet: outer shell on dominant pole, secondary pole core, primary pole core
+    const bool negDom = (negPeak >= posPeak);
+    const float domSpan = std::max(negDom ? -effNegMin : effPosMax, 1e-3f);
+    const float secSpan = std::max(negDom ? effPosMax : -effNegMin, 1e-3f);
+    const std::vector<float>& domSnaps = negDom ? negSnaps : posSnaps;
+    const std::vector<float>& secSnaps = negDom ? posSnaps : negSnaps;
+
+    const float domSign = negDom ? -1.0f : 1.0f;
+    const float secSign = negDom ? 1.0f : -1.0f;
+    const float domLo = negDom ? effNegMin : (0.05f * domSpan);
+    const float domHi = negDom ? (-0.05f * domSpan) : effPosMax;
+    const float secLo = negDom ? (0.05f * secSpan) : effNegMin;
+    const float secHi = negDom ? effPosMax : (-0.05f * secSpan);
+
+    vals[0] = snapVal(domSign * 0.40f * domSpan, domLo, domHi, domSnaps, 0.12f * domSpan);
+    vals[1] = snapVal(secSign * 0.62f * secSpan, secLo, secHi, secSnaps, 0.12f * secSpan);
+    vals[2] = snapVal(domSign * 0.76f * domSpan, domLo, domHi, domSnaps, 0.12f * domSpan);
+    if (negDom && vals[2] >= vals[0] - 0.05f * domSpan) {
+      vals[2] = std::max(rangeMin, vals[0] - 0.15f * domSpan);
+    } else if (!negDom && vals[2] <= vals[0] + 0.05f * domSpan) {
+      vals[2] = std::min(rangeMax, vals[0] + 0.15f * domSpan);
+    }
+    belowFlags[0] = negDom;
+    belowFlags[1] = !negDom;
+    belowFlags[2] = negDom;
+    ops[0] = 0.22f;
+    ops[1] = 0.72f;
+    ops[2] = 1.00f;
+  }
+
   for (int i = 0; i < kMaxIsoSurfaces; ++i) {
     slots[i].enabled = true;
-    slots[i].isoValue = vals[i];
+    slots[i].belowThreshold = belowFlags[i];
+    slots[i].polarityLocked = false;
+    slots[i].isoValue = std::clamp(vals[i], rangeMin, rangeMax);
     slots[i].opacity = ops[i];
     slots[i].lockColor = false;
   }
@@ -691,12 +879,18 @@ void IsoBoxState::setSlotIsoValue(int slotIdx, float newVal, const LoadedVolume*
     }
     for (int i = 0; i < kMaxIsoSurfaces; ++i) {
       slots[i].isoValue = std::clamp(slots[i].isoValue + delta, rangeMin, rangeMax);
+      if (isDivergingProduct && !slots[i].polarityLocked) {
+        slots[i].belowThreshold = (slots[i].isoValue < 0.0f);
+      }
       slots[i].extractDirty = true;
       slots[i].projectDirty = true;
       slots[i].chartProjectDirty = true;
     }
   } else {
     slots[slotIdx].isoValue = newVal;
+    if (isDivergingProduct && !slots[slotIdx].polarityLocked) {
+      slots[slotIdx].belowThreshold = (slots[slotIdx].isoValue < 0.0f);
+    }
     slots[slotIdx].extractDirty = true;
     slots[slotIdx].projectDirty = true;
     slots[slotIdx].chartProjectDirty = true;
@@ -705,6 +899,16 @@ void IsoBoxState::setSlotIsoValue(int slotIdx, float newVal, const LoadedVolume*
   if (vol) {
     syncUnlockedSlotColors(*vol);
   }
+}
+
+void IsoBoxState::toggleSlotPolarity(int slotIdx)
+{
+  if (slotIdx < 0 || slotIdx >= kMaxIsoSurfaces) return;
+  slots[slotIdx].belowThreshold = !slots[slotIdx].belowThreshold;
+  slots[slotIdx].polarityLocked = true;
+  slots[slotIdx].extractDirty = true;
+  slots[slotIdx].projectDirty = true;
+  slots[slotIdx].chartProjectDirty = true;
 }
 
 void IsoBoxState::sampleScalarGrid(const LoadedVolume& vol, bool coarseDrag)
@@ -813,7 +1017,10 @@ void IsoBoxState::extractSlotMesh(int slotIdx)
   const int ny = gridNy;
   const int nz = gridNz;
   const float iso = slot.isoValue;
-  const float missFill = std::min(rangeMin - 5.0f, iso - 10.0f);
+  const bool below = slot.belowThreshold;
+  const float missFill = below
+    ? std::max(rangeMax + 5.0f, iso + 10.0f)
+    : std::min(rangeMin - 5.0f, iso - 10.0f);
 
   const double dLon = std::max(wrapDeltaLon(maxLon - minLon), kMinBoxSpanDeg);
   const double dLat = std::max(maxLat - minLat, kMinBoxSpanDeg);
@@ -865,9 +1072,8 @@ void IsoBoxState::extractSlotMesh(int slotIdx)
     const float zMin = std::min(slabMin[static_cast<size_t>(z)], slabMin[static_cast<size_t>(z + 1)]);
     const float zMax = std::max(slabMax[static_cast<size_t>(z)], slabMax[static_cast<size_t>(z + 1)]);
     if (!std::isfinite(zMin) || !std::isfinite(zMax)) continue;
-    if (iso > zMax) continue;
-    // Note: if iso < zMin, valid-to-missing edges can still produce boundary shells if any cell is missing,
-    // so only skip when we know there are no crossings in the slab by checking inside cells.
+    if (below ? (iso < zMin) : (iso > zMax)) continue;
+    // Note: if iso < zMin (or iso > zMax for below), valid-to-missing edges can still produce boundary shells.
 
     for (int y = 0; y < ny - 1; ++y) {
       for (int x = 0; x < nx - 1; ++x) {
@@ -879,7 +1085,7 @@ void IsoBoxState::extractSlotMesh(int slotIdx)
           const int cz = z + kCornerOffset[k][2];
           const float v = scalars[nodeIdx(cx, cy, cz)];
           cv[k] = v;
-          if (v > kIsoMissingCheck && v >= iso) {
+          if (v > kIsoMissingCheck && (below ? (v <= iso) : (v >= iso))) {
             cubeIndex |= (1 << k);
           }
         }
@@ -931,9 +1137,10 @@ void IsoBoxState::extractSlotMesh(int slotIdx)
             gradAt(x0, y0, z0, g0x, g0y, g0z);
             gradAt(x1, y1, z1, g1x, g1y, g1z);
 
-            float ne = -(g0x + t * (g1x - g0x));
-            float nn = -(g0y + t * (g1y - g0y));
-            float nu = -(g0z + t * (g1z - g0z));
+            const float nSign = below ? 1.0f : -1.0f;
+            float ne = nSign * (g0x + t * (g1x - g0x));
+            float nn = nSign * (g0y + t * (g1y - g0y));
+            float nu = nSign * (g0z + t * (g1z - g0z));
             const float nlen = std::sqrt(ne * ne + nn * nn + nu * nu);
             if (nlen > 1e-6f && std::isfinite(nlen)) {
               const float inv = 1.0f / nlen;
@@ -1153,23 +1360,31 @@ void IsoBoxState::rebuildFloorComposite(const LoadedVolume& vol)
   floorH = gridNy;
   floorRgba.assign(static_cast<size_t>(gridNx) * static_cast<size_t>(gridNy) * 4, 0);
 
+  const IsoFloorMode mode = effectiveFloorMode();
   for (int y = 0; y < gridNy; ++y) {
     for (int x = 0; x < gridNx; ++x) {
-      float maxVal = kIsoMissingVal;
+      float bestVal = kIsoMissingVal;
       bool found = false;
       for (int z = 0; z < gridNz; ++z) {
         const size_t idx = (static_cast<size_t>(z) * static_cast<size_t>(gridNy) + static_cast<size_t>(y)) *
                            static_cast<size_t>(gridNx) + static_cast<size_t>(x);
         const float v = scalars[idx];
         if (v > kIsoMissingCheck) {
-          if (!found || v > maxVal) {
-            maxVal = v;
+          if (!found) {
+            bestVal = v;
             found = true;
+            if (mode == IsoFloorMode::Base) break;
+          } else if (mode == IsoFloorMode::Max) {
+            if (v > bestVal) bestVal = v;
+          } else if (mode == IsoFloorMode::Min) {
+            if (v < bestVal) bestVal = v;
+          } else if (mode == IsoFloorMode::MaxAbs) {
+            if (std::abs(v) > std::abs(bestVal)) bestVal = v;
           }
         }
       }
       if (!found) continue;
-      const RgColor c = vol.colorMap->getColor(maxVal);
+      const RgColor c = vol.colorMap->getColor(bestVal);
       const size_t outIdx = (static_cast<size_t>(y) * static_cast<size_t>(gridNx) + static_cast<size_t>(x)) * 4;
       floorRgba[outIdx + 0] = c.r;
       floorRgba[outIdx + 1] = c.g;
